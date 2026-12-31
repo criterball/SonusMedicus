@@ -1,0 +1,48 @@
+[package]
+name = "sonusmedicus"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "GPL-3.0-or-later"
+description = "A sound editor that is easy for beginners and complete for experts"
+
+[[bin]]
+name = "SonusMedicus"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+# Same eframe pin as the sister projects, so parts can be shared.
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Reads MP3, WAV, M4A, FLAC, OGG and AIFF files. Plays through the sound card. The system's own file window.
+symphonia = { version = "0.6", default-features = false, features = ["all"] }
+cpal = "0.18"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+md-5 = "0.10"
+mp3lame-encoder = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+# Direct3D 12 (graphics card, else software), OpenGL as last resort.
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "wgpu", "accesskit"] }
+wgpu = { version = "27", default-features = false, features = ["dx12"] }
+# Finding and recording the sound of single programs (the version cpal uses).
+windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wayland"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"

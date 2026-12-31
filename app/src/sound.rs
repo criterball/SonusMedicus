@@ -1,0 +1,202 @@
+//! A sound in memory, the picture data for drawing it, and the plain edits (cut, paste, fades, louder).
+
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Samples per step of the coarse picture data.
+const BLOCK: usize = 256;
+
+#[derive(Clone)]
+pub struct Channel {
+    pub data: Arc<Vec<f32>>,
+    /// Lowest and highest sample of every BLOCK samples.
+    peaks: Arc<Vec<(f32, f32)>>,
+}
+
+fn low_high(s: &[f32]) -> (f32, f32) {
+    s.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)))
+}
+
+impl Channel {
+    pub fn new(data: Vec<f32>) -> Channel {
+        let peaks = data.chunks(BLOCK).map(low_high).collect();
+        Channel { data: Arc::new(data), peaks: Arc::new(peaks) }
+    }
+    /// Lowest and highest value in a stretch: exact for short stretches, from the coarse data for long ones.
+    pub fn range(&self, r: Range<usize>) -> Option<(f32, f32)> {
+        let r = r.start.min(self.data.len())..r.end.min(self.data.len());
+        if r.is_empty() {
+            return None;
+        }
+        Some(if r.len() < BLOCK * 4 {
+            low_high(&self.data[r])
+        } else {
+            self.peaks[r.start / BLOCK..r.end.div_ceil(BLOCK).min(self.peaks.len())].iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p.0), h.max(p.1)))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Sound {
+    pub rate: u32,
+    pub ch: Vec<Channel>,
+}
+
+impl Sound {
+    pub fn new(rate: u32, ch: Vec<Vec<f32>>) -> Sound {
+        Sound { rate, ch: ch.into_iter().map(Channel::new).collect() }
+    }
+    pub fn len(&self) -> usize {
+        self.ch.first().map_or(0, |c| c.data.len())
+    }
+    pub fn seconds(&self, samples: usize) -> f64 {
+        samples as f64 / self.rate as f64
+    }
+    fn map(&self, f: impl Fn(&[f32]) -> Vec<f32>) -> Sound {
+        Sound { rate: self.rate, ch: self.ch.iter().map(|c| Channel::new(f(&c.data))).collect() }
+    }
+    pub fn part(&self, r: Range<usize>) -> Sound {
+        self.map(|d| d[r.clone()].to_vec())
+    }
+    pub fn without(&self, r: Range<usize>) -> Sound {
+        self.map(|d| [&d[..r.start], &d[r.end..]].concat())
+    }
+    /// Puts `other` in place of `r` (an empty stretch: puts it between). A missing channel is filled from the first one.
+    pub fn with(&self, r: Range<usize>, other: &Sound) -> Sound {
+        let ch = self.ch.iter().enumerate().map(|(i, c)| {
+            let o = other.ch.get(i).or(other.ch.first());
+            Channel::new([&c.data[..r.start], o.map_or(&[][..], |o| &o.data[..]), &c.data[r.end..]].concat())
+        });
+        Sound { rate: self.rate, ch: ch.collect() }
+    }
+    /// Changes the samples in `r`: `f` gets the sample and its place in the stretch, 0 to 1.
+    pub fn shaped(&self, r: Range<usize>, f: impl Fn(f32, f32) -> f32) -> Sound {
+        let n = r.len().saturating_sub(1).max(1) as f32;
+        self.map(|d| {
+            let mut d = d.to_vec();
+            for (i, v) in d[r.clone()].iter_mut().enumerate() {
+                *v = f(*v, i as f32 / n);
+            }
+            d
+        })
+    }
+    pub fn reversed(&self, r: Range<usize>) -> Sound {
+        self.map(|d| {
+            let mut d = d.to_vec();
+            d[r.clone()].reverse();
+            d
+        })
+    }
+    pub fn loudest(&self, r: Range<usize>) -> f32 {
+        self.ch.iter().filter_map(|c| c.range(r.clone())).fold(0.0, |m, (l, h)| m.max(-l).max(h))
+    }
+}
+
+pub fn from_db(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+/// A made-up piece of music for trying the window and for the tests.
+pub fn demo(seconds: f32) -> Sound {
+    let rate = 44100u32;
+    let n = (seconds * rate as f32) as usize;
+    let mut noise = 0x1234_5678u32;
+    let mut rnd = move || {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        noise as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    let chords = [[110.0, 220.0, 277.2, 329.6], [98.0, 196.0, 246.9, 293.7], [87.3, 174.6, 220.0, 261.6], [82.4, 164.8, 207.7, 246.9]];
+    let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let mut hiss = 0.0f32;
+    for i in 0..n {
+        let t = i as f32 / rate as f32;
+        let whole = t / seconds;
+        // Quiet start, a build-up, a break, a big end, fading out.
+        let shape = [(0.0, 0.05), (0.12, 0.18), (0.3, 0.5), (0.42, 0.95), (0.55, 0.8), (0.6, 0.25), (0.66, 0.9), (0.84, 0.85), (0.93, 0.2), (1.0, 0.0)];
+        let k = shape.windows(2).find(|w| whole <= w[1].0).unwrap_or(&shape[8..10]);
+        let loud = k[0].1 + (k[1].1 - k[0].1) * ((whole - k[0].0) / (k[1].0 - k[0].0));
+        let c = &chords[(t / 2.0) as usize % 4];
+        let beat = (t * 2.0).fract();
+        let tone = |f: f32, d: f32| (std::f32::consts::TAU * f * t + d).sin() + 0.4 * (std::f32::consts::TAU * 2.0 * f * t).sin() + 0.2 * (std::f32::consts::TAU * 5.0 * f * t).sin();
+        let bass = tone(c[0], 0.0) * 0.28;
+        let kick = (std::f32::consts::TAU * 55.0 * beat).sin() * (-beat * 9.0).exp() * 0.6;
+        let snare = rnd() * (-(t + 0.25).rem_euclid(0.5) * 22.0).exp() * 0.35;
+        hiss = hiss * 0.6 + rnd() * 0.4;
+        let pluck = (-beat * 3.0).exp() * 0.8 + 0.2;
+        l.push((loud * (bass + kick + snare + pluck * 0.22 * (tone(c[1], 0.0) + 0.5 * tone(c[2], 1.0))) + hiss * 0.012).clamp(-1.0, 1.0));
+        r.push((loud * (bass + kick + snare * 0.8 + pluck * 0.24 * (tone(c[3], 0.5) + 0.4 * tone(c[1], 2.0))) + hiss * 0.012).clamp(-1.0, 1.0));
+    }
+    Sound::new(rate, vec![l, r])
+}
+
+/// Strength of the frequencies in a stretch, in dB, for `bars` bars from 40 Hz to 18 kHz.
+pub fn spectrum(data: &[f32], rate: u32, bars: usize) -> Vec<f32> {
+    const N: usize = 2048;
+    let mut re = [0f32; N];
+    let mut im = [0f32; N];
+    for (i, v) in data.iter().take(N).enumerate() {
+        let window = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos();
+        re[(i as u32).reverse_bits() as usize >> (32 - N.trailing_zeros())] = v * window;
+    }
+    let mut size = 2;
+    while size <= N {
+        let step = -std::f32::consts::TAU / size as f32;
+        for start in (0..N).step_by(size) {
+            for k in 0..size / 2 {
+                let (s, c) = (step * k as f32).sin_cos();
+                let (a, b) = (start + k, start + k + size / 2);
+                let (x, y) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
+                (re[b], im[b]) = (re[a] - x, im[a] - y);
+                re[a] += x;
+                im[a] += y;
+            }
+        }
+        size *= 2;
+    }
+    let edge = |i: usize| (40.0 * 450f32.powf(i as f32 / bars as f32) * N as f32 / rate as f32) as usize;
+    (0..bars).map(|b| {
+        let (a, z) = (edge(b).max(1), edge(b + 1).min(N / 2 - 1));
+        let top = (a..=z.max(a)).map(|i| re[i].hypot(im[i])).fold(0.0, f32::max) / (N as f32 / 4.0);
+        20.0 * top.max(1e-6).log10()
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s() -> Sound {
+        Sound::new(100, vec![(0..10).map(|v| v as f32 / 10.0).collect(), vec![0.5; 10]])
+    }
+    #[test]
+    fn edits() {
+        let a = s();
+        assert_eq!(&*a.part(2..4).ch[0].data, &[0.2, 0.3]);
+        assert_eq!(a.without(2..9).ch[0].data.len(), 3);
+        // Cutting a part out and putting it back gives the same sound.
+        let back = a.without(2..5).with(2..2, &a.part(2..5));
+        assert_eq!(back.ch[0].data, a.ch[0].data);
+        assert_eq!(back.ch[1].data, a.ch[1].data);
+        let f = a.shaped(0..10, |v, k| v * k);
+        assert_eq!((f.ch[1].data[0], f.ch[1].data[9]), (0.0, 0.5));
+        assert_eq!(a.reversed(0..10).ch[0].data[0], 0.9);
+        assert_eq!(a.loudest(0..10), 0.9);
+    }
+    #[test]
+    fn coarse_picture_matches_samples() {
+        let d = demo(1.0);
+        let (l, h) = d.ch[0].range(0..d.len()).unwrap();
+        assert_eq!((l, h), low_high(&d.ch[0].data));
+    }
+    #[test]
+    fn spectrum_finds_a_tone() {
+        let tone: Vec<f32> = (0..2048).map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / 44100.0).sin()).collect();
+        let v = spectrum(&tone, 44100, 30);
+        let top = (0..30).max_by(|a, b| v[*a].total_cmp(&v[*b])).unwrap();
+        let f = |i: usize| 40.0 * 450f32.powf(i as f32 / 30.0);
+        assert!(f(top) <= 1040.0 && f(top + 1) >= 960.0, "{top}");
+        assert!(v[top].abs() < 2.0, "{}", v[top]);
+    }
+}

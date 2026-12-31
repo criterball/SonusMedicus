@@ -1,0 +1,8 @@
+/app/target/
+/app/target-dist/
+/dist/
+/scripts/local.env
+*.part
+SonusMedicusData/
+__pycache__/
+/docs/NAME-IDEAS.txt
