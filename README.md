@@ -5,7 +5,7 @@ Free software, GNU GPL version 3 or later. Written in Rust. For Windows 10 and 1
 
 ![The window with a made-up song](docs/screenshots/simple.png)
 
-> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.8.0), shared as it
+> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.8.3), shared as it
 > is, without any warranty and without support. Keep a backup of every recording and file that matters to you, and work on copies.
 > Mind your ears and your speakers: start quietly.
 
@@ -19,6 +19,7 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 | ![Recording](docs/screenshots/recording.png) Recording: the whole recording so far runs along the bottom | ![Record options](docs/screenshots/record-options.png) Options, and your own level for the automatic start |
 | ![Split into songs](docs/screenshots/split.png) One recording, many songs | ![Noise removal](docs/screenshots/effect.png) An effect: listen before and after |
 | ![Full view](docs/screenshots/full-jet-mono-ice.png) The full view, in another look | ![Windows](docs/screenshots/windows-overlap.png) Several sounds at once |
+| ![Convert files](docs/screenshots/convert.png) Many files into another kind at once | ![First page](docs/screenshots/start.png) The first page |
 | ![AI tool](docs/screenshots/ai.png) An AI tool says what it wants to download, and from where | ![Settings](docs/screenshots/settings.png) Settings |
 
 <sub>All pictures show made-up sounds and device names.</sub>
@@ -61,6 +62,7 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 - Several sounds at once, as tabs or as windows inside the program.
 - Cut, copy, paste, mix, delete, keep only this, undo and redo, zoom. Undo remembers only what a step changed, and moves old steps to
   the disk when they become too much for the memory; they vanish when the program ends.
+- **Convert files**: many files, or whole folders, into another kind at once, with their titles. Every file shows whether it worked.
 - **Clean and restore**: "Fix my recording" in one go, or hiss, humming (it finds the exact place), clicks and crackle, and silence
   between words, each for itself.
 - **Loudness**: louder / quieter, best loudness, fades, even out loudness (compressor), stop distortion (limiter).
@@ -77,10 +79,14 @@ Tests with real sound devices on Linux and macOS, and a few more kinds of files.
 ## Good to know
 - No installation. Settings are kept in the folder `SonusMedicusData` beside the program. No sound and no information about you is sent anywhere. The program
   goes to the internet only when you press the button that downloads an AI model.
+- While you record, the computer and its screen stay awake. If a sound device goes away or the computer plays on another one, the program
+  connects again by itself. Where the sound broke off is told after Stop and written to `SonusMedicusData/last-recording.txt`.
+- "Convert files" on the first page (or File menu) turns many files into another kind at once. The old files stay, and nothing is overwritten.
 - The microphones listen only while the Record window is open.
 - While you record, a safety copy is written into `SonusMedicusData/recordings` once a second. It goes away when you save the
-  recording or close it without saving. If the program or the computer fails, the next start offers it. It needs about 23 MB for
-  each minute and source, in memory and on the disk.
+  recording or close it without saving. If the program or the computer fails, the next start offers it. It needs about 23 MB on
+  the disk for each minute and source. While you record, no more than about 600 MB stay in memory, however long it takes; the Record
+  window says how long the disk will last. After Stop the whole sound is opened in memory again.
 - Windows may warn about an unknown publisher, because the program is not signed.
 
 ## macOS

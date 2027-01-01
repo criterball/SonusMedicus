@@ -106,7 +106,8 @@ fn au(b: &[u8], _: &Progress) -> Opened {
     let rest = b.get(from..).ok_or(SHORT)?;
     // All ones: the length was not known when the file was made.
     let whole = size == u32::MAX || size as usize <= rest.len();
-    let s = samples(&rest[..rest.len().min(size as usize)], k, big, rate, n)?;
+    let mut s = samples(&rest[..rest.len().min(size as usize)], k, big, rate, n)?;
+    s.tags = std::sync::Arc::new(crate::tags::Tags::au(b.get(24..from).unwrap_or(&[])));
     Ok((s, (!whole).then(|| "The end of this file is missing.".into())))
 }
 
@@ -391,7 +392,8 @@ fn tracker(b: &[u8], p: &Progress) -> Opened {
         ch.iter_mut().flatten().for_each(|v| *v /= top);
     }
     let note = if ch[0].len() >= LONGEST { "This tune never ends; the first hour was taken." } else { "Tracker music was turned into sound; the single notes cannot be edited here." };
-    Ok((Sound::new(RATE, ch), Some(note.into())))
+    let title = m.name.trim_matches(['\0', ' ']).to_string();
+    Ok((Sound { tags: std::sync::Arc::new(crate::tags::Tags { title, ..Default::default() }), ..Sound::new(RATE, ch) }, Some(note.into())))
 }
 
 /// How to read a file nobody knows.

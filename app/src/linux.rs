@@ -1,6 +1,6 @@
 //! The sound of single programs on Linux, from PulseAudio or from PipeWire, which speaks the same language.
 
-use super::Tap;
+use super::{Feeder, Tap};
 use futures::executor::block_on;
 use pulseaudio::protocol::{self as pa, stream::BufferAttr, stream::StreamFlags, ChannelMap, Command, Prop, Props, RecordStreamParams, SampleFormat, SampleSpec};
 use pulseaudio::{Client, RecordStream};
@@ -184,6 +184,7 @@ impl Capture {
         let (s, bad) = (stop.clone(), problem.clone());
         let thread = std::thread::spawn(move || {
             let (Some(mut a), Ok(c)) = (Asker::new(), Client::from_env(c"SonusMedicus")) else { return bad.store(1, Relaxed) };
+            let feed = Feeder::new(tap, 2);
             let mut parts: HashMap<u32, Part> = HashMap::new();
             let mut last = None::<Instant>;
             while !s.load(Relaxed) {
@@ -211,7 +212,7 @@ impl Capture {
                 let out = mix(&mut held.iter_mut().map(|h| { let on = h.1.elapsed() < Duration::from_millis(150); (&mut h.0, on) }).collect::<Vec<_>>());
                 drop(held);
                 if !out.is_empty() {
-                    tap.push(&out, 2);
+                    feed.give(out);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }

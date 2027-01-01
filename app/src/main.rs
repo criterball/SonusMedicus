@@ -3,6 +3,7 @@
 
 mod ai;
 mod app;
+mod convert;
 mod dialogs;
 mod effects;
 mod files;
@@ -63,7 +64,7 @@ fn main() {
     if args.first().is_some_and(|a| a == "--check") {
         for f in &args[1..] {
             match files::open(f.as_ref(), &files::Progress::default()) {
-                Ok((s, note)) => println!("{f}: {} channels, {} Hz, {:.2} s, loudest {:.3} {}", s.ch.len(), s.rate, s.seconds(s.len()), s.loudest(0..s.len()), note.unwrap_or_default()),
+                Ok((s, note)) => println!("{f}: {} channels, {} Hz, {:.2} s, loudest {:.3} {} {}", s.ch.len(), s.rate, s.seconds(s.len()), s.loudest(0..s.len()), note.unwrap_or_default(), if s.tags.is_empty() { String::new() } else { format!("{:?}", crate::tags::Tags { cover: s.tags.cover.as_ref().map(|c| (c.0.clone(), vec![c.1.len() as u8])), ..(*s.tags).clone() }) }),
                 Err(e) => println!("{f}: {e}"),
             }
         }
@@ -134,6 +135,14 @@ fn main() {
         if let Err(e) = r {
             println!("{e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    // Records what the computer plays, without a window: --record SECONDS OUT.wav [STALL]
+    if args.len() >= 3 && args[0] == "--record" {
+        match record::unseen(args[1].parse().unwrap_or(5.0), args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0)).and_then(|(s, report)| save::save(&s, &save::Options { format: save::Format::Wav, ..Default::default() }, args[2].as_ref(), &files::Progress::default()).map(|_| report)) {
+            Ok(r) => println!("{}", if r.is_empty() { "Nothing unusual happened." } else { &r }),
+            Err(e) => { println!("{e}"); std::process::exit(1) }
         }
         return;
     }

@@ -35,7 +35,8 @@ fn pick<T: PartialEq + Copy>(ui: &mut Ui, name: &str, hint: &str, v: &mut T, lis
     ui.end_row();
 }
 
-fn save_options(ui: &mut Ui, p: &Palette, o: &mut Options, s: &crate::sound::Sound) {
+/// `s`: the sound that will be saved; None: many different ones.
+fn save_options(ui: &mut Ui, p: &Palette, o: &mut Options, s: Option<&crate::sound::Sound>) {
     let named = |l: &[(u32, &str)]| l.iter().map(|x| (x.0, x.1.to_string())).collect::<Vec<_>>();
     let kbps = |l: &[u32]| l.iter().map(|x| (*x, format!("{x} kbit/s"))).collect::<Vec<_>>();
     egui::Grid::new("save options").striped(false).num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
@@ -71,26 +72,26 @@ fn save_options(ui: &mut Ui, p: &Palette, o: &mut Options, s: &crate::sound::Sou
                 pick(ui, "Size", "", &mut o.opus_way, &named(&[(0, "Variable (usual)"), (1, "Nearly even"), (2, "Even")]));
             }
         }
-        let real = o.final_rate(s.rate);
-        let same = Options { rate: 0, ..o.clone() }.final_rate(s.rate);
-        let mut l = vec![(0, format!("As it is ({same} Hz)"))];
+        let real = o.final_rate(s.map_or(44100, |s| s.rate));
+        let mut l = vec![(0, s.map_or("As it is".into(), |s| format!("As it is ({} Hz)", Options { rate: 0, ..o.clone() }.final_rate(s.rate))))];
         l.extend(RATES.iter().filter(|r| o.can(**r)).map(|r| (*r, format!("{r} Hz{}", match r { 8000 => ", telephone", 44100 => ", CD", 48000 => ", film", _ => "" }))));
         if o.rate != 0 && !o.can(o.rate) {
             l.push((o.rate, format!("{} Hz becomes {real} Hz", o.rate)));
         }
         pick(ui, "Sample rate", "How many times a second the sound is measured", &mut o.rate, &l);
-        pick(ui, "Channels", "", &mut o.channels, &[(0, format!("As it is ({})", match s.ch.len() { 1 => "mono".into(), 2 => "stereo".into(), n => format!("{n}") })), (1, "Mono: one for both ears".into()), (2, "Stereo: left and right".into())]);
+        pick(ui, "Channels", "", &mut o.channels, &[(0, s.map_or("As it is".into(), |s| format!("As it is ({})", match s.ch.len() { 1 => "mono".into(), 2 => "stereo".into(), n => format!("{n}") }))), (1, "Mono: one for both ears".into()), (2, "Stereo: left and right".into())]);
     });
     let few = match o.format { Format::Wav => o.wav_bits < 24, Format::Flac => o.flac_bits < 24, Format::Aiff => o.aiff_bits < 24, _ => false };
     if few {
         ui.checkbox(&mut o.dither, "Smooth the steps (dither)").on_hover_text("Very soft noise instead of a scratchy sound in quiet places. A sound that already has this fineness is not touched.");
     }
-    if s.ch.len() > 2 && o.final_channels(s.ch.len()) < s.ch.len() {
+    if let Some(s) = s && s.ch.len() > 2 && o.final_channels(s.ch.len()) < s.ch.len() {
         ui.label(RichText::new(format!("{} channels are mixed into {}.", s.ch.len(), o.final_channels(s.ch.len()))).color(p.caution));
     }
     ui.add_space(6.0);
-    let b = o.size(s) as f64;
-    ui.label(RichText::new(if b >= 1e6 { format!("About {:.1} MB", b / 1e6) } else { format!("About {:.0} KB", (b / 1e3).max(1.0)) }).font(mono(13.0)));
+    if let Some(b) = s.map(|s| o.size(s) as f64) {
+        ui.label(RichText::new(if b >= 1e6 { format!("About {:.1} MB", b / 1e6) } else { format!("About {:.0} KB", (b / 1e3).max(1.0)) }).font(mono(13.0)));
+    }
     if ui.button("Back to the usual options").clicked() {
         *o = Options { format: o.format, ..Options::default() };
     }
@@ -162,6 +163,10 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
                 ui.add(egui::ProgressBar::new(done as f32 / 1000.0).show_percentage());
             } else {
                 ui.horizontal(|ui| { ui.spinner(); ui.label("Please wait…") });
+            }
+            let says = j.progress.says.lock().unwrap().clone();
+            if !says.is_empty() {
+                ui.label(says);
             }
             ui.add_space(6.0);
             if done > 0 && ui.button("Stop").clicked() {
@@ -288,7 +293,7 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
                     ui.label(RichText::new("Options").font(semibold(15.0)));
                     ui.label(RichText::new("The usual ones are good; you need not change anything.").font(reg(11.5)).color(p.text_muted));
                     ui.add_space(4.0);
-                    save_options(ui, p, &mut o, &d.sound);
+                    save_options(ui, p, &mut o, Some(&d.sound));
                 });
             });
             a.set.save = o;
@@ -398,7 +403,7 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
                             if ui.add_enabled(f != Format::M4a || crate::system::m4a(), egui::Button::selectable(o.format == f, n)).on_hover_text(format!("{what}. {best}")).clicked() { o.format = f }
                         }
                     });
-                    egui::CollapsingHeader::new("Quality and other options").show(ui, |ui| save_options(ui, p, &mut o, &sound));
+                    egui::CollapsingHeader::new("Quality and other options").show(ui, |ui| save_options(ui, p, &mut o, Some(&sound)));
                 });
             });
             (a.set.split, a.set.save) = (way, o);
@@ -410,6 +415,38 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
                 Want::Close => keep = false,
             }
             // A click beside the window must not throw away the typed titles.
+            false
+        }
+        Dialog::Convert(c) => {
+            use crate::convert::Want;
+            let (mut o, folder) = (a.set.save.clone(), a.set.convert_to.clone());
+            let name = FORMATS.iter().find(|f| f.0 == o.format).unwrap().2;
+            let mut want = Want::Nothing;
+            window(ctx, p, icons::SWAP, "Convert files", 760.0, |ui| {
+                want = crate::convert::show(ui, p, c, folder.as_deref(), name, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Make of them:");
+                        for (f, _, n, what, best) in FORMATS {
+                            if ui.add_enabled(f != Format::M4a || crate::system::m4a(), egui::Button::selectable(o.format == f, n)).on_hover_text(format!("{what}. {best}")).clicked() { o.format = f }
+                        }
+                    });
+                    egui::CollapsingHeader::new("Quality and other options").show(ui, |ui| save_options(ui, p, &mut o, None));
+                });
+            });
+            if o != a.set.save {
+                a.set.save = o;
+                c.again();
+            }
+            match want {
+                Want::Nothing => {}
+                Want::Files => a.ask_more(ctx, false),
+                Want::AddFolder => a.ask_more(ctx, true),
+                Want::Folder => a.ask_target(ctx),
+                Want::Beside => if a.set.convert_to.take().is_some() { c.again() },
+                Want::Go => a.convert(ctx, c.open_ones()),
+                Want::Close => keep = false,
+            }
+            // A click beside the window must not throw away the list.
             false
         }
         Dialog::Tags(t) => window(ctx, p, icons::PENCIL, "Title and artist", 520.0, |ui| {
@@ -720,8 +757,17 @@ fn record(ui: &mut Ui, p: &Palette, r: &mut Recorder, keep: &mut bool, done: &mu
     if o.wait && (!running || r.waiting()) {
         start_level(ui, p, o, r.loud, r.waiting().then(|| r.heard().1).filter(|b| *b > -90.0));
     }
+    if let Some(e) = r.worry() {
+        ui.label(RichText::new(e).font(semibold(13.5)).color(p.bad));
+    }
     if let Some(e) = r.trouble() {
         ui.label(RichText::new(e).color(p.caution));
+    } else if let Some(s) = r.room_left() {
+        let t = match s / 60 {
+            m if m >= 120 => format!("{} hours", m / 60),
+            m => format!("{m} minutes"),
+        };
+        ui.label(RichText::new(format!("The disk has room for {t} more.")).font(reg(11.5)).color(if s < 1800 { p.caution } else { p.text_muted }));
     }
     ui.add_space(4.0);
     if !running {

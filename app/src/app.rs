@@ -108,7 +108,7 @@ pub enum Arrange { Overlap, Columns, Rows }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
-    Open, New, Save, Close, Undo, Redo, Cut, Copy, Paste, PasteNew, Mix, Delete, Trim, SelectAll, SelectNone,
+    Open, Fix, Convert, New, Save, Close, Undo, Redo, Cut, Copy, Paste, PasteNew, Mix, Delete, Trim, SelectAll, SelectNone,
     ZoomAll, ZoomIn, ZoomOut, ZoomSelect, Play, PlayPart, Stop, Start, End, Back, Forward, Record, Loop,
     Settings, About, Demo, Simple, Full, Quit, Fx(Kind), Tabs, Windows(Arrange), Toolbar, Tags, Mark, NextMark, LastMark, Split,
 }
@@ -131,6 +131,8 @@ pub enum Dialog {
     Tags(crate::tags::Tags),
     /// One recording, many files.
     Split(Box<crate::split::Split>),
+    /// Many files into another kind.
+    Convert(crate::convert::Convert),
     /// Unsaved work: close this sound, or everything.
     Leave { quit: bool },
     Effect { kind: Kind, values: Vec<f32> },
@@ -144,6 +146,10 @@ pub struct App {
     pub now: usize,
     clip: Option<Sound>,
     pub dialog: Dialog,
+    /// The file that is being opened is to be fixed.
+    fix: bool,
+    /// What went wrong while recording, until the sound is there.
+    report: String,
     pub note: String,
     playing: bool,
     stop_at: usize,
@@ -232,7 +238,7 @@ impl App {
         if let Some(v) = o.zoom { set.zoom = v }
         let set_agreed = set.agreed;
         let mut a = App {
-            set, saved, applied: None, docs: vec![], now: 0, clip: None, dialog: Dialog::None, note: String::new(), playing: false, stop_at: 0, looping: false,
+            set, saved, applied: None, docs: vec![], now: 0, clip: None, dialog: Dialog::None, note: String::new(), report: String::new(), fix: false, playing: false, stop_at: 0, looping: false,
             volume: 1.0, balance: 0.0, speed: 1.0, dials: Default::default(), needles: Default::default(), visual: Visual::default(), levels: [0.0; 2], peaks: [0.0; 2], test: o.test, welcome: !o.test && !set_agreed || o.dialog == "welcome", player: None, seen: 0, job: None, leaving: false, count: 0, arrange: Arrange::Overlap, arranged: 0, front: None, frames: 0, placed: false, rec: None, trial: Trial::default(),
         };
         a.look(ctx);
@@ -266,6 +272,15 @@ impl App {
                 Dialog::Record
             }
             "tags" => Dialog::Tags(crate::tags::Tags { title: "Evening walk".into(), artist: "The Neighbours".into(), year: "1987".into(), cover: Some(("image/png".into(), vec![0; 48_000])), ..Default::default() }),
+            "convert" => {
+                use crate::convert::State;
+                let mut c = crate::convert::Convert::default();
+                c.add(["Evening walk.wav", "Rain again.wav", "Last train.wma", "Old tape.mp3", "Interview.m4a"].map(PathBuf::from).to_vec());
+                c.list[0].state = State::Good("Evening walk.mp3".into(), None);
+                c.list[1].state = State::Good("Rain again (2).mp3".into(), None);
+                c.list[3].state = State::Bad("This file is damaged.".into());
+                Dialog::Convert(c)
+            }
             "split" => {
                 // Three songs with pauses and titles, for the picture.
                 let one = sound::demo(20.0);
@@ -405,7 +420,7 @@ impl App {
             Cmd::Cut | Cmd::Copy | Cmd::Delete | Cmd::Trim | Cmd::ZoomSelect | Cmd::SelectNone | Cmd::PlayPart => sel,
             Cmd::Paste | Cmd::Mix => d.is_some() && self.clip.is_some(),
             Cmd::PasteNew => self.clip.is_some(),
-            Cmd::Open | Cmd::New | Cmd::Record | Cmd::Settings | Cmd::About | Cmd::Demo | Cmd::Simple | Cmd::Full | Cmd::Quit | Cmd::Loop | Cmd::Tabs | Cmd::Toolbar => true,
+            Cmd::Open | Cmd::Fix | Cmd::Convert | Cmd::New | Cmd::Record | Cmd::Settings | Cmd::About | Cmd::Demo | Cmd::Simple | Cmd::Full | Cmd::Quit | Cmd::Loop | Cmd::Tabs | Cmd::Toolbar => true,
             _ => d.is_some(),
         }
     }
@@ -418,6 +433,11 @@ impl App {
         let clip = self.clip.clone();
         match c {
             Cmd::Open => self.ask_open(ctx),
+            Cmd::Convert => self.dialog = Dialog::Convert(Default::default()),
+            Cmd::Fix => {
+                self.ask_open(ctx);
+                self.fix = true;
+            }
             Cmd::New => self.add(Doc::new("New sound", Sound::new(44100, vec![vec![0.0; 44100 * 10]; 2]))),
             Cmd::Demo => self.add(Doc::new("Demo song", sound::demo(40.0))),
             Cmd::Save => self.dialog = Dialog::Save,
@@ -612,8 +632,12 @@ impl App {
     fn job_done(&mut self) {
         let Some(r) = self.job.as_ref().and_then(|j| j.result.try_recv().ok()) else { return };
         self.job = None;
+        let fix = std::mem::take(&mut self.fix);
         match r {
             Ok(Done::Opened(list, notes, strange)) => {
+                if fix && !list.is_empty() {
+                    self.dialog = App::effect(effects::ALL.iter().find(|e| e.kind == Kind::Restore).unwrap());
+                }
                 for (path, s) in list {
                     self.add(Doc::new(&path.file_name().unwrap_or_default().to_string_lossy(), s));
                 }
@@ -644,7 +668,11 @@ impl App {
                     self.add(d);
                 }
                 self.note = format!("Recorded{}. It is not saved yet.{}", if n > 1 { format!(": {n} sounds") } else { String::new() }, if worked { " Undo gives you the untouched recording." } else { "" });
-                if long {
+                // What went wrong is more important than advice.
+                let report = std::mem::take(&mut self.report);
+                if !report.is_empty() {
+                    self.note = format!("Recorded, not saved yet. {report}");
+                } else if long {
                     self.note += " Several songs in it? File, Split into songs.";
                 }
             }
@@ -664,7 +692,14 @@ impl App {
                 }
                 self.note = note;
             }
-            Ok(Done::Folder(f)) => self.set.split.folder = Some(f),
+            Ok(Done::Folder(f)) => if let Dialog::Convert(c) = &mut self.dialog {
+                c.again();
+                self.set.convert_to = Some(f);
+            } else {
+                self.set.split.folder = Some(f);
+            },
+            Ok(Done::Chosen(l)) => if let Dialog::Convert(c) = &mut self.dialog { c.add(l) },
+            Ok(Done::Converted(l, stopped)) => if let Dialog::Convert(c) = &mut self.dialog { c.finished(l, stopped) },
             Ok(Done::Pieces(n, f)) => {
                 self.dialog = Dialog::None;
                 self.note = format!("{n} {} saved in {}. The whole recording is still open and unchanged.", if n == 1 { "file" } else { "files" }, f.display());
@@ -674,6 +709,7 @@ impl App {
             Err(e) if matches!(self.dialog, Dialog::Effect { .. }) && !e.is_empty() => self.trial.note = e,
             // Its window lies on top of the line for remarks.
             Err(e) if matches!(self.dialog, Dialog::Split(_)) => if let Dialog::Split(s) = &mut self.dialog { s.note = e },
+            Err(e) if matches!(self.dialog, Dialog::Convert(_)) => if let Dialog::Convert(c) = &mut self.dialog { c.note = e },
             Err(e) if e.is_empty() => self.note = "Stopped. Nothing was changed.".into(),
             Err(e) => self.note = e,
         }
@@ -683,11 +719,16 @@ impl App {
     pub fn recorded(&mut self, ctx: &egui::Context) {
         let Some(mut r) = self.rec.take() else { return };
         let ((list, copies), separate, marks, o) = (r.stop(), r.separate, r.marks.clone(), self.set.record.clone());
+        self.report = std::mem::take(&mut r.report);
         if list.is_empty() {
             self.note = "Nothing was recorded.".into();
             return;
         }
         self.job = Some(Job::start("Preparing the recording".into(), ctx.clone(), move |_| {
+            let mut copies = copies;
+            copies.resize_with(list.len(), || None);
+            // If this fails, the copies stay on the disk.
+            let list = list.into_iter().zip(&mut copies).map(|(t, k)| t.track(k.as_mut())).collect::<Result<Vec<_>, _>>()?;
             let copies: Vec<Option<Arc<Kept>>> = copies.into_iter().map(|k| k.map(Arc::new)).collect();
             let made = live::finish(list, &o, separate, &marks).ok_or("Nothing was recorded.")?;
             Ok(Done::Recorded(made.into_iter().map(|m| { let k = m.from.iter().filter_map(|i| copies.get(*i)?.clone()).collect(); (m, k) }).collect()))
@@ -708,6 +749,30 @@ impl App {
     pub fn ask_folder(&mut self, ctx: &egui::Context) {
         let ask = pick_folder(&self.set.split.folder);
         self.job = Some(Job::start("Choosing a folder".into(), ctx.clone(), move |_| Ok(files::wait(ask).map_or(Done::Nothing, |f| Done::Folder(f.path().to_path_buf())))));
+    }
+
+    /// Where the converted files go.
+    pub fn ask_target(&mut self, ctx: &egui::Context) {
+        let ask = pick_folder(&self.set.convert_to);
+        self.job = Some(Job::start("Choosing a folder".into(), ctx.clone(), move |_| Ok(files::wait(ask).map_or(Done::Nothing, |f| Done::Folder(f.path().to_path_buf())))));
+    }
+
+    /// Files, or a folder with files, for the list of those to convert.
+    pub fn ask_more(&mut self, ctx: &egui::Context, folder: bool) {
+        let d = rfd::AsyncFileDialog::new();
+        self.job = Some(if folder {
+            let ask = d.pick_folder();
+            Job::start("Choosing a folder".into(), ctx.clone(), move |_| Ok(files::wait(ask).map_or(Done::Nothing, |f| Done::Chosen(vec![f.path().to_path_buf()]))))
+        } else {
+            let ask = d.add_filter("Sound files", &files::READS).add_filter("All files", &["*"]).pick_files();
+            Job::start("Choose the sound files".into(), ctx.clone(), move |_| Ok(files::wait(ask).map_or(Done::Nothing, |l| Done::Chosen(l.iter().map(|f| f.path().to_path_buf()).collect()))))
+        });
+    }
+
+    pub fn convert(&mut self, ctx: &egui::Context, list: Vec<PathBuf>) {
+        let (folder, o) = (self.set.convert_to.clone(), self.set.save.clone());
+        let end = crate::dialogs::FORMATS.iter().find(|f| f.0 == o.format).unwrap().1;
+        self.job = Some(Job::start(format!("Converting {} {}", list.len(), if list.len() == 1 { "file" } else { "files" }), ctx.clone(), move |p| crate::convert::run(&list, folder.as_deref(), &o, end, p).map(|(l, s)| Done::Converted(l, s))));
     }
 
     /// Saves all pieces; asks for the folder if there is none yet.
@@ -923,7 +988,7 @@ impl App {
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if self.job.is_none() && !self.welcome && !dropped.is_empty() {
-            self.open(ctx, dropped);
+            if let Dialog::Convert(c) = &mut self.dialog { c.add(dropped) } else { self.open(ctx, dropped) }
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.leaving && (self.job.is_some() || self.rec.as_ref().is_some_and(|r| r.since.is_some()) || self.docs.iter().any(|d| d.changed)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -979,6 +1044,7 @@ impl App {
                         item(ui, self, icons::RECORD, "Record…", "", Cmd::Record, cmd);
                         item(ui, self, icons::SAVE, "Save…", "Ctrl+S", Cmd::Save, cmd);
                         item(ui, self, icons::PENCIL, "Title and artist…", "", Cmd::Tags, cmd);
+                        item(ui, self, icons::SWAP, "Convert files…", "", Cmd::Convert, cmd);
                         item(ui, self, icons::CUT, "Split into songs…", "", Cmd::Split, cmd);
                         ui.separator();
                         item(ui, self, icons::X, "Close this sound", "Ctrl+W", Cmd::Close, cmd);
@@ -1052,11 +1118,12 @@ impl App {
                     let cards = [
                         (icons::OPEN, YELLOW, "Open a sound", "Music, a voice note, any sound file", Cmd::Open),
                         (icons::MIC, RED, "Record", "Your voice or anything the microphone hears", Cmd::Record),
-                        (icons::CLEAN, GREEN, "Fix a recording", "Remove hiss, humming, clicks", Cmd::Open),
+                        (icons::CLEAN, GREEN, "Fix a recording", "Opens it and removes hiss, humming, clicks", Cmd::Fix),
+                        (icons::SWAP, Color32::from_rgb(70, 170, 255), "Convert files", "Many at once: WAV to MP3, anything to anything", Cmd::Convert),
                     ];
                     let k = letters();
-                    let w = ((ui.available_width() - 40.0) / 3.0).min(270.0 * k);
-                    ui.allocate_ui_with_layout(vec2(w * 3.0 + 40.0, 180.0 * k), Layout::left_to_right(Align::Center), |ui| {
+                    let w = ((ui.available_width() - 60.0) / 4.0).min(250.0 * k);
+                    ui.allocate_ui_with_layout(vec2(w * 4.0 + 60.0, 180.0 * k), Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 20.0;
                         for (i, c, t, s, to) in cards {
                             let (rect, r) = ui.allocate_exact_size(vec2(w, 176.0 * k), Sense::click());
@@ -1438,6 +1505,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
             a.job_done();
         }
+    }
+    /// "Fix a recording" goes on to the repair; "Open a sound" does not, and neither does the next file.
+    #[test]
+    fn fixing_opens_the_repair() {
+        let ctx = egui::Context::default();
+        let mut a = App::new(&ctx, StartOptions { test: true, ..Default::default() });
+        for (fix, files) in [(true, 1), (false, 1), (true, 0), (false, 1)] {
+            a.dialog = Dialog::None;
+            a.fix |= fix;
+            a.job = Some(Job::start("t".into(), ctx.clone(), move |_| Ok(Done::Opened((0..files).map(|_| ("a.wav".into(), sound::demo(1.0))).collect(), vec![], None))));
+            wait(&mut a);
+            assert_eq!(matches!(a.dialog, Dialog::Effect { kind: Kind::Restore, .. }), fix && files > 0);
+        }
+        assert_eq!(a.docs.len(), 3);
     }
     #[test]
     fn effects_change_the_right_sound() {

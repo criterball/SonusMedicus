@@ -22,6 +22,8 @@ pub struct Progress {
     /// 0 to 1000; more: cannot be told.
     pub done: AtomicU32,
     pub cancel: AtomicBool,
+    /// A line under the bar.
+    pub says: std::sync::Mutex<String>,
 }
 
 pub enum Done {
@@ -42,6 +44,10 @@ pub enum Done {
     Folder(PathBuf),
     /// All pieces were saved there: how many.
     Pieces(usize, PathBuf),
+    /// Files or a folder for the list of files to convert.
+    Chosen(Vec<PathBuf>),
+    /// What became of each file, and whether it was stopped.
+    Converted(Vec<(PathBuf, crate::convert::State)>, bool),
     /// The file window was closed without a choice.
     Nothing,
 }
@@ -149,7 +155,17 @@ pub fn open(path: &Path, p: &Progress) -> old::Opened {
         return old::amr(&s, p);
     }
     match crate::system::open(path, p) {
-        Ok(s) => Ok((s, None)),
+        Ok(mut s) => {
+            // The system gives the sound only.
+            if head.starts_with(&[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11]) {
+                let size = head.get(16..24).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap())).min(16 << 20);
+                let mut b = vec![];
+                if file.seek(SeekFrom::Start(0)).and_then(|_| (&mut file).take(size).read_to_end(&mut b)).is_ok() {
+                    s.tags = Arc::new(Tags::asf(&b));
+                }
+            }
+            Ok((s, None))
+        }
         Err(x) if x.is_empty() => Err(x),
         Err(_) => Err(e),
     }

@@ -27,6 +27,14 @@ pub fn picture_kind(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(&[0xFF, 0xD8, 0xFF]) { Some("image/jpeg") } else if b.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") } else { None }
 }
 
+/// A number, small end first.
+fn num(b: &[u8], at: usize, n: usize) -> Option<usize> {
+    Some(b.get(at..at.checked_add(n)?)?.iter().rev().fold(0u64, |a, v| a << 8 | *v as u64) as usize)
+}
+fn words(b: &[u8]) -> String {
+    String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|c| *c != 0).collect::<Vec<_>>())
+}
+
 fn little(n: usize) -> [u8; 4] {
     (n as u32).to_le_bytes()
 }
@@ -37,6 +45,102 @@ fn big(n: usize) -> [u8; 4] {
 impl Tags {
     pub fn is_empty(&self) -> bool {
         *self == Tags::default()
+    }
+    /// One entry by the name that AU and Windows Media files give it. The first answer counts.
+    fn named(&mut self, name: &str, v: &str) {
+        let name = name.to_lowercase();
+        let to = match name.strip_prefix("wm/").unwrap_or(&name) {
+            "title" => &mut self.title,
+            "artist" | "author" => &mut self.artist,
+            "album" | "albumtitle" => &mut self.album,
+            "albumartist" | "album_artist" => &mut self.album_artist,
+            "composer" => &mut self.composer,
+            "year" | "date" => &mut self.year,
+            "track" | "tracknumber" => &mut self.track,
+            "genre" => &mut self.genre,
+            "comment" | "description" => &mut self.comment,
+            _ => return,
+        };
+        if to.is_empty() {
+            *to = v.trim_matches(['\0', ' ', '\r', '\n']).to_string();
+        }
+    }
+    /// The words in the head of an AU file: lines like "title=...", or just a remark.
+    pub fn au(b: &[u8]) -> Tags {
+        let text = String::from_utf8_lossy(b);
+        let text = text.trim_matches(['\0', ' ', '\r', '\n']);
+        let mut t = Tags::default();
+        for (n, v) in text.lines().filter_map(|l| l.split_once('=')) {
+            t.named(n.trim(), v);
+        }
+        if t.is_empty() {
+            t.comment = text.to_string();
+        }
+        t
+    }
+    /// One entry of a Windows Media file.
+    fn media(&mut self, name: &str, kind: usize, v: &[u8]) {
+        match kind {
+            0 => self.named(name, &words(v)),
+            3..=5 => self.named(name, &num(v, 0, v.len().min(8)).unwrap_or(0).to_string()),
+            // Kind, size, type and name of the picture, then the picture itself.
+            1 if name == "WM/Picture" && self.cover.is_none() => {
+                let mut from = 5;
+                for _ in 0..2 {
+                    while v.get(from..from + 2).is_some_and(|c| c != [0, 0]) { from += 2 }
+                    from += 2;
+                }
+                self.cover = v.get(from..).and_then(|p| Some((picture_kind(p)?.to_string(), p.to_vec())));
+            }
+            _ => {}
+        }
+    }
+    /// The head of a Windows Media file (ASF).
+    pub fn asf(b: &[u8]) -> Tags {
+        let mut t = Tags::default();
+        let Some(whole) = num(b, 16, 8) else { return t };
+        let mut rest = b.get(30..whole.min(b.len())).unwrap_or(&[]);
+        while let Some(size) = num(rest, 16, 8).filter(|s| (24..=rest.len()).contains(s)) {
+            let body = &rest[24..size];
+            if rest.starts_with(&[0x33, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0, 0xAA, 0, 0x62, 0xCE, 0x6C]) {
+                // Five lengths, then the texts: title, artist, rights, description, rating.
+                let mut at = 10;
+                for (i, name) in ["title", "artist", "", "description", ""].into_iter().enumerate() {
+                    let n = num(body, i * 2, 2).unwrap_or(0);
+                    if let Some(v) = body.get(at..at + n) { t.named(name, &words(v)) }
+                    at += n;
+                }
+            } else if rest.starts_with(&[0x40, 0xA4, 0xD0, 0xD2, 0x07, 0xE3, 0xD2, 0x11, 0x97, 0xF0, 0, 0xA0, 0xC9, 0x5E, 0xA8, 0x50]) {
+                let mut at = 2;
+                for _ in 0..num(body, 0, 2).unwrap_or(0) {
+                    let mut part = || { let n = num(body, at, 2)?; let p = body.get(at + 2..at + 2 + n)?; at += 2 + n; Some(p) };
+                    let Some(name) = part().map(words) else { break };
+                    let Some(kind) = num(body, at, 2) else { break };
+                    at += 2;
+                    let mut part = || { let n = num(body, at, 2)?; let p = body.get(at + 2..at + 2 + n)?; at += 2 + n; Some(p) };
+                    let Some(v) = part() else { break };
+                    t.media(&name, kind, v);
+                }
+            } else if rest.starts_with(&[0xB5, 0x03, 0xBF, 0x5F, 0x2E, 0xA9, 0xCF, 0x11, 0x8E, 0xE3, 0, 0xC0, 0x0C, 0x20, 0x53, 0x65]) {
+                // A second head inside: entries that are too large for the first place, such as pictures.
+                let mut inner = body.get(22..).unwrap_or(&[]);
+                while let Some(size) = num(inner, 16, 8).filter(|s| (24..=inner.len()).contains(s)) {
+                    let list = &inner[24..size];
+                    if inner.starts_with(&[0x94, 0x1C, 0x23, 0x44, 0x98, 0x94, 0xD1, 0x49, 0xA1, 0x41, 0x1D, 0x13, 0x4E, 0x45, 0x70, 0x54]) {
+                        let mut at = 2;
+                        for _ in 0..num(list, 0, 2).unwrap_or(0) {
+                            let (Some(n), Some(kind), Some(len)) = (num(list, at + 4, 2), num(list, at + 6, 2), num(list, at + 8, 4)) else { break };
+                            let (Some(name), Some(v)) = (list.get(at + 12..at + 12 + n), list.get(at + 12 + n..at + 12 + n + len)) else { break };
+                            t.media(&words(name), kind, v);
+                            at += 12 + n + len;
+                        }
+                    }
+                    inner = &inner[size..];
+                }
+            }
+            rest = &rest[size..];
+        }
+        t
     }
     /// Takes in what the reader of a file has found. The first answer counts, unless a later one is the same but longer:
     /// old MP3 files keep a second, shortened list at their end.
@@ -439,4 +543,41 @@ pub fn cue(marks: &[usize]) -> Vec<u8> {
         b.extend([&little(i + 1)[..], &little(*m), b"data", &[0; 8], &little(*m)].concat());
     }
     b
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    #[test]
+    fn windows_media_and_au() {
+        let w = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let object = |id: [u8; 16], body: Vec<u8>| [&id[..], &(body.len() as u64 + 24).to_le_bytes(), &body].concat();
+        let short = |n: usize| (n as u16).to_le_bytes();
+        let png = [b"\x89PNG\r\n\x1a\n".to_vec(), vec![9; 500]].concat();
+        let picture = [&[3u8][..], &(png.len() as u32).to_le_bytes(), &w("image/png"), &w("Front"), &png].concat();
+        let (title, artist) = (w("Evening"), w("Neighbours"));
+        let plain = [&short(title.len())[..], &short(artist.len()), &[0; 6], &title, &artist].concat();
+        let entry = |n: &str, kind: usize, v: &[u8]| [&short(w(n).len())[..], &w(n), &short(kind), &short(v.len()), v].concat();
+        let more = [&short(3)[..], &entry("WM/Year", 0, &w("1987")), &entry("Title", 0, &w("not this one")), &entry("WM/TrackNumber", 3, &7u32.to_le_bytes())].concat();
+        let name = w("WM/Picture");
+        let large = [&short(1)[..], &[0; 4], &short(name.len()), &short(1), &(picture.len() as u32).to_le_bytes(), &name, &picture].concat();
+        let library = object([0x94, 0x1C, 0x23, 0x44, 0x98, 0x94, 0xD1, 0x49, 0xA1, 0x41, 0x1D, 0x13, 0x4E, 0x45, 0x70, 0x54], large);
+        let all = [object([0x33, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0, 0xAA, 0, 0x62, 0xCE, 0x6C], plain),
+            object([0x40, 0xA4, 0xD0, 0xD2, 0x07, 0xE3, 0xD2, 0x11, 0x97, 0xF0, 0, 0xA0, 0xC9, 0x5E, 0xA8, 0x50], more),
+            object([0xB5, 0x03, 0xBF, 0x5F, 0x2E, 0xA9, 0xCF, 0x11, 0x8E, 0xE3, 0, 0xC0, 0x0C, 0x20, 0x53, 0x65], [vec![0; 22], library].concat())].concat();
+        let b = [&[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0, 0xAA, 0, 0x62, 0xCE, 0x6C][..], &(all.len() as u64 + 30).to_le_bytes(), &[0; 6], &all].concat();
+        let t = Tags::asf(&b);
+        assert_eq!((&*t.title, &*t.artist, &*t.year, &*t.track), ("Evening", "Neighbours", "1987", "7"));
+        assert!(t.cover == Some(("image/png".into(), png)));
+        // Cut off or damaged anywhere: fewer words, but no crash.
+        for i in 0..b.len() {
+            Tags::asf(&b[..i]);
+            let mut d = b.clone();
+            d[i] ^= 0xFF;
+            Tags::asf(&d);
+        }
+        assert_eq!(Tags::au(b"title=One\nartist=Two\n\0\0").artist, "Two");
+        assert_eq!(Tags::au(b"made in 1991\0").comment, "made in 1991");
+        assert!(Tags::au(&[0; 8]).is_empty());
+    }
 }

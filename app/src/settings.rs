@@ -24,11 +24,13 @@ pub struct Settings {
     pub save: crate::save::Options,
     pub record: crate::live::Options,
     pub split: crate::split::Way,
+    /// Where converted files go; None: beside the old ones.
+    pub convert_to: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { agreed: false, theme: "cobalt".into(), face: "clean".into(), letters: 1.0, zoom: 1.0, full: false, lamp: "warm".into(), visual: "bars".into(), ai: false, windows: false, tools: vec![], effects: vec![], save: Default::default(), record: Default::default(), split: Default::default() }
+        Settings { agreed: false, theme: "cobalt".into(), face: "clean".into(), letters: 1.0, zoom: 1.0, full: false, lamp: "warm".into(), visual: "bars".into(), ai: false, windows: false, tools: vec![], effects: vec![], save: Default::default(), record: Default::default(), split: Default::default(), convert_to: None }
     }
 }
 

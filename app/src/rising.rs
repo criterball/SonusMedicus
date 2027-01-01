@@ -20,11 +20,10 @@ impl Rising {
     pub fn frames(&self) -> usize {
         self.frames
     }
-    /// What has come since the last time.
-    pub fn more(&mut self, ch: &[&[f32]], rate: u32) {
-        let (Some(l), r) = (ch.first(), ch.last()) else { return };
-        self.stereo = ch.len() > 1;
-        for (l, r) in l.iter().zip(r.unwrap().iter()) {
+    /// Channel by channel in turn, `n` of them.
+    pub fn more(&mut self, data: &[f32], n: usize, rate: u32) {
+        self.stereo = n > 1;
+        for f in data.chunks_exact(n) {
             let at = self.frames as u64 * 100 / rate.max(1) as u64;
             self.frames += 1;
             let mut i = (at >> self.doubled) as usize;
@@ -36,7 +35,7 @@ impl Rising {
             if i >= self.steps.len() {
                 self.steps.resize(i + 1, [[0.0; 2]; 2]);
             }
-            for (s, v) in self.steps[i].iter_mut().zip([*l, *r]) {
+            for (s, v) in self.steps[i].iter_mut().zip([f[0], f[n - 1]]) {
                 *s = [s[0].min(v), s[1].max(v)];
             }
         }
@@ -124,7 +123,7 @@ mod tests {
         let all: Vec<f32> = (0..rate as usize * 600).map(|i| if (3_600_000..3_600_040).contains(&i) { -0.9 } else { 0.1 }).collect();
         for n in [1, 79, 80, 441, 4000].into_iter().cycle() {
             let b = (at + n).min(all.len());
-            w.more(&[&all[at..b]], rate);
+            w.more(&all[at..b], 1, rate);
             at = b;
             if at == all.len() { break }
         }

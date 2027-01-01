@@ -14,6 +14,8 @@ use win as programs;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod programs;
+#[path = "guard.rs"]
+mod guard;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -23,14 +25,200 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind { Mic, Speakers, Program(u32) }
 
+/// Frames in one part of a recording.
+const PART: usize = 1 << 16;
+
+/// Sound that comes after a break, until it flows steadily again.
+struct Crowd { since: Instant, steady: Instant, frames: usize, data: Vec<f32> }
+
 struct Store {
-    ch: Vec<Vec<f32>>,
+    n: usize,
+    /// The newest parts, channel by channel in turn; all but the last are full. Small parts: a long recording never has to be
+    /// moved to a larger place while sound comes in.
+    parts: VecDeque<Vec<f32>>,
+    /// So many frames before them lie only in the safety copy.
+    gone: usize,
+    /// All frames, also those.
+    len: usize,
+    /// The picture of all of it.
+    rising: Rising,
     start: Instant,
     /// When sound came in last.
     last: Instant,
+    /// After a moment without sound: what has come since. Only when the crowd has passed is it known whether something is missing,
+    /// or was only late.
+    crowd: Option<Crowd>,
+    /// How many frames the clock of the sound card is behind the clock of the computer.
+    lag: f64,
     rate: u32,
+    holes: Holes,
     /// Where a pause was: there the sound is faded for a moment, or it would click.
     joins: Vec<usize>,
+}
+
+/// Listens for places where the sound breaks off, and for long silence.
+#[derive(Default)]
+struct Holes {
+    /// How loud the last few thousandths of a second were.
+    near: f32,
+    /// Silent frames in a row, and how loud it was just before them.
+    quiet: usize,
+    cut: f32,
+    at: usize,
+    /// First frame, length, broke off in the middle of the sound.
+    found: Vec<(usize, usize, bool)>,
+}
+
+impl Holes {
+    fn hear(&mut self, data: &[f32], n: usize, rate: u32) {
+        let fall = (-500.0 / rate as f32).exp();
+        for f in data.chunks_exact(n) {
+            let top = f.iter().fold(0f32, |m, v| m.max(v.abs()));
+            if top < 1e-5 {
+                if self.quiet == 0 { self.cut = self.near }
+                self.quiet += 1;
+            } else if self.quiet > 0 {
+                self.end(rate);
+            }
+            self.near = top.max(self.near * fall);
+            self.at += 1;
+        }
+    }
+    /// So many frames never came.
+    fn nothing(&mut self, frames: usize) {
+        if self.quiet == 0 { self.cut = self.near }
+        self.quiet += frames;
+        self.at += frames;
+    }
+    fn end(&mut self, rate: u32) {
+        // A song that fades out is not broken off.
+        let broken = self.cut > 0.003 && self.quiet > rate as usize / 20;
+        if (broken || self.quiet > rate as usize * 20) && self.found.len() < 1000 {
+            self.found.push((self.at - self.quiet, self.quiet, broken));
+        }
+        self.quiet = 0;
+    }
+}
+
+impl Store {
+    fn new(rate: u32, n: usize, start: Instant) -> Store {
+        Store { n, parts: VecDeque::new(), gone: 0, len: 0, rising: Rising::default(), start, last: start, crowd: None, lag: 0.0, rate, holes: Holes::default(), joins: vec![] }
+    }
+    /// Whole frames.
+    fn add(&mut self, mut data: &[f32]) {
+        self.len += data.len() / self.n;
+        self.holes.hear(data, self.n, self.rate);
+        while !data.is_empty() {
+            if self.parts.back().is_none_or(|p| p.len() == PART * self.n) {
+                self.parts.push_back(Vec::with_capacity(PART * self.n));
+            }
+            let to = self.parts.back_mut().unwrap();
+            let k = data.len().min(PART * self.n - to.len());
+            to.extend_from_slice(&data[..k]);
+            data = &data[k..];
+        }
+    }
+    /// So many frames should have come until then.
+    fn due(&self, t: Instant) -> f64 {
+        t.saturating_duration_since(self.start).as_secs_f64() * self.rate as f64
+    }
+    /// Sound from the device.
+    fn take(&mut self, data: &[f32], now: Instant) {
+        let gap = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        if gap > 0.1 && self.crowd.is_none() {
+            self.crowd = Some(Crowd { since: self.last, steady: self.last, frames: 0, data: vec![] });
+        }
+        let Some(c) = &mut self.crowd else {
+            self.add(data);
+            // Follows slowly: clocks drift apart in a long recording, and that is no hole.
+            self.lag += (self.due(now) - self.len as f64 - self.lag) * 0.02;
+            return;
+        };
+        c.data.extend_from_slice(data);
+        let flowed = (now - c.steady).as_secs_f64();
+        if gap > 0.05 {
+            // The computer stood still once more.
+            (c.steady, c.frames) = (self.last, 0);
+        } else {
+            c.frames += data.len() / self.n;
+            if flowed > 0.15 {
+                // Faster than it is played: there is still something in the queue.
+                if c.frames as f64 > flowed * self.rate as f64 * 1.3 {
+                    (c.steady, c.frames) = (self.last, 0);
+                } else {
+                    self.settle(true);
+                    return;
+                }
+            }
+        }
+        // A device that brings its sound in large lumps is never steady.
+        if (now - c.since).as_secs() >= 3 {
+            self.settle(true);
+        }
+    }
+    /// The crowd has passed: what is still missing really never came, and becomes silence. `sure` is false when the recording ends
+    /// before that is known: then half a second may just as well still be in the queue.
+    fn settle(&mut self, sure: bool) {
+        let Some(Crowd { data, .. }) = self.crowd.take() else { return };
+        let missing = self.due(self.last) - (self.len + data.len() / self.n) as f64 - self.lag;
+        if missing > self.rate as f64 * if sure { 0.05 } else { 0.5 } {
+            self.silence(missing as usize);
+        }
+        self.add(&data);
+    }
+    fn silence(&mut self, mut frames: usize) {
+        let none = vec![0.0; PART.min(frames) * self.n];
+        while frames > 0 {
+            let k = frames.min(PART);
+            self.add(&none[..k * self.n]);
+            frames -= k;
+        }
+    }
+    /// The stretches of memory with everything since this frame.
+    fn since(&self, from: usize) -> impl Iterator<Item = &[f32]> {
+        let from = from.max(self.gone) - self.gone;
+        self.parts.iter().enumerate().skip(from / PART).map(move |(i, p)| &p[(from.saturating_sub(i * PART) * self.n).min(p.len())..])
+    }
+    fn grow(&mut self) {
+        let mut r = std::mem::take(&mut self.rising);
+        self.since(r.frames()).for_each(|p| r.more(p, self.n, self.rate));
+        self.rising = r;
+    }
+}
+
+/// A recorded source after Stop. Its beginning may lie only in the safety copy.
+pub struct Taken { name: String, store: Store, len: usize, gain: f32, mic: bool, room: Option<Sound> }
+
+impl Taken {
+    /// Puts it together. This takes a while for long recordings.
+    pub fn track(self, copy: Option<&mut Kept>) -> Result<Track, String> {
+        let Taken { name, store: mut st, len, gain, mic, room } = self;
+        st.settle(false);
+        let mut ch: Vec<Vec<f32>> = vec![vec![]; st.n];
+        for c in &mut ch {
+            c.try_reserve_exact(len.max(st.len)).map_err(|_| kept::TOO_LONG)?;
+        }
+        if st.gone > 0 {
+            let copy = copy.ok_or_else(|| kept::lost("The safety copy is missing."))?;
+            copy.load(st.gone, st.rate, &mut ch).map_err(|e| kept::lost(&e))?;
+        }
+        while let Some(p) = st.parts.pop_front() {
+            ch.iter_mut().enumerate().for_each(|(c, to)| to.extend(p.iter().skip(c).step_by(st.n)));
+        }
+        ch.iter_mut().for_each(|c| c.resize(len, 0.0));
+        // Softly over the place of a pause.
+        let soft = st.rate as usize / 200;
+        for j in st.joins.iter().filter(|j| **j >= soft && **j + soft <= len) {
+            for c in &mut ch {
+                for i in 0..soft {
+                    c[j + i] *= i as f32 / soft as f32;
+                    c[j - 1 - i] *= i as f32 / soft as f32;
+                }
+            }
+        }
+        Ok(Track { name, sound: Sound::new(st.rate, ch), gain, mic, room })
+    }
 }
 
 /// At least so many frames are kept for the meters and for the moment before the start.
@@ -75,12 +263,48 @@ pub struct Tap {
     rate: AtomicU32,
     /// Pause, or over.
     hold: AtomicBool,
+    /// The device says that nothing will come any more.
+    lost: AtomicBool,
+    /// It is gone, and the program tries to find it again.
+    away: AtomicBool,
+    /// What happened, and at which second.
+    log: Mutex<Vec<(f64, String)>>,
     /// Somebody wants to hear it at once.
     ears: Mutex<Option<Arc<Ring>>>,
 }
 
+/// Between the device and the storing: whoever takes sound from a device must never wait, or the next sound is lost. So it is only
+/// handed over here, with its time, and stored by a thread of its own, which ends when this is dropped.
+pub struct Feeder { to: std::sync::mpsc::Sender<(Vec<f32>, Instant)>, tap: Arc<Tap>, n: usize }
+
+impl Feeder {
+    pub fn new(tap: Arc<Tap>, n: usize) -> Feeder {
+        let (to, from) = std::sync::mpsc::channel::<(Vec<f32>, Instant)>();
+        let t = tap.clone();
+        std::thread::spawn(move || from.iter().for_each(|(d, at)| t.push_at(&d, n, at)));
+        Feeder { to, tap, n }
+    }
+    pub fn give(&self, data: Vec<f32>) {
+        self.tap.to_ears(&data, self.n);
+        let _ = self.to.send((data, Instant::now()));
+    }
+}
+
 impl Tap {
+    #[cfg(test)]
     pub fn push(&self, data: &[f32], n: usize) {
+        self.to_ears(data, n);
+        self.push_at(data, n, Instant::now());
+    }
+    fn to_ears(&self, data: &[f32], n: usize) {
+        if let Ok(e) = self.ears.try_lock() && let Some(e) = e.as_ref() && let Ok(mut q) = e.try_lock() {
+            q.extend(data.chunks_exact(n).map(|f| [f[0], f[1.min(n - 1)]]));
+            let more = q.len().saturating_sub(RECENT);
+            q.drain(..more);
+        }
+    }
+    /// `at`: when it came from the device.
+    fn push_at(&self, data: &[f32], n: usize, at: Instant) {
         let top = data.iter().fold(0f32, |m, v| m.max(v.abs()));
         self.top.fetch_max(top.to_bits(), Relaxed);
         if let Ok(mut r) = self.recent.lock() {
@@ -92,11 +316,6 @@ impl Tap {
             r.count += (data.len() / n) as u64;
             r.last = Some(Instant::now());
         }
-        if let Ok(e) = self.ears.try_lock() && let Some(e) = e.as_ref() && let Ok(mut q) = e.try_lock() {
-            q.extend(data.chunks_exact(n).map(|f| [f[0], f[1.min(n - 1)]]));
-            let more = q.len().saturating_sub(RECENT);
-            q.drain(..more);
-        }
         let Ok(mut s) = self.store.lock() else { return };
         if self.hold.load(Relaxed) {
             return;
@@ -104,15 +323,53 @@ impl Tap {
         let Some(s) = s.as_mut() else { return };
         let frames = data.len() / n;
         // Windows sends nothing while nothing plays: such gaps become silence, so that several sources stay together.
-        let due = (s.start.elapsed().as_secs_f64() * s.rate as f64) as usize;
-        let have = s.ch[0].len() + frames;
-        // Only after a real pause: clocks of sound cards drift apart, and that must not tear holes into a long recording.
-        let paused = s.last.elapsed().as_secs_f64() > 0.1;
-        s.last = Instant::now();
-        let gap = if paused && due > have + s.rate as usize / 20 { due - have } else { 0 };
-        for (c, to) in s.ch.iter_mut().enumerate() {
-            to.resize(to.len() + gap, 0.0);
-            to.extend(data.iter().skip(c).step_by(n));
+        if n == s.n {
+            s.take(&data[..frames * n], at);
+        } else {
+            s.take(&data.chunks_exact(n).flat_map(|f| (0..s.n).map(|c| f[c.min(n - 1)])).collect::<Vec<f32>>(), at);
+        }
+    }
+    /// For a source that has been silent for long: the silence goes in little by little, not all at once at the next sound.
+    /// The last two seconds stay open, because sound may still be on its way.
+    pub fn rest(&self) {
+        let mut s = self.store.lock().unwrap();
+        if self.hold.load(Relaxed) {
+            return;
+        }
+        if let Some(s) = s.as_mut() && s.last.elapsed().as_secs() >= 5 {
+            s.settle(true);
+            let due = (s.due(Instant::now()) - s.lag - 2.0 * s.rate as f64).max(0.0) as usize;
+            s.silence(due.saturating_sub(s.len));
+        }
+    }
+    /// The safety copy holds everything up to this frame, safely on the disk: what is more than `most` samples leaves the memory.
+    pub fn release(&self, safe: usize, most: usize) {
+        let mut s = self.store.lock().unwrap();
+        let Some(s) = s.as_mut() else { return };
+        s.grow();
+        let mut old = vec![];
+        while s.parts.len() * PART * s.n > most && s.gone + PART <= safe && s.parts.len() > 1 {
+            old.extend(s.parts.pop_front());
+            s.gone += PART;
+        }
+    }
+    fn note(&self, what: &str) {
+        let at = self.store.lock().unwrap().as_ref().map(|s| s.start.elapsed().as_secs_f64());
+        let mut l = self.log.lock().unwrap();
+        if let Some(at) = at && l.len() < 1000 {
+            l.push((at, what.into()));
+        }
+    }
+    /// What a device reports while it runs.
+    fn told(&self, e: &cpal::Error) {
+        use cpal::ErrorKind::*;
+        match e.kind() {
+            Xrun => self.note("The computer was too busy, a little sound was lost."),
+            DeviceChanged | RealtimeDenied => {}
+            _ => {
+                self.note(&format!("The system reports: {e}."));
+                self.lost.store(true, Relaxed);
+            }
         }
     }
     /// From now on everything is kept.
@@ -126,16 +383,39 @@ impl Tap {
         r.rest(rate, self.most.load(Relaxed).max(RECENT));
         let n = (rate as f64 * before) as usize;
         let have = n.min(r.f.len());
-        let ch = (0..channels).map(|c| std::iter::repeat_n(0.0, n - have).chain(r.f.iter().skip(r.f.len() - have).map(|f| f[c])).collect()).collect();
         let now = Instant::now();
+        let mut s = Store::new(rate, channels, now - Duration::from_secs_f64(before));
+        s.last = now;
+        s.silence(n - have);
+        s.add(&r.f.iter().skip(r.f.len() - have).flat_map(|f| (0..channels).map(|c| f[c.min(1)])).collect::<Vec<f32>>());
         self.hold.store(false, Relaxed);
-        *store = Some(Store { ch, start: now - Duration::from_secs_f64(before), last: now, rate, joins: vec![] });
+        *store = Some(s);
+    }
+    /// Nothing more will come: what waited for the rest is taken in.
+    pub fn settle(&self) {
+        if let Some(s) = self.store.lock().unwrap().as_mut() {
+            s.settle(false);
+        }
+    }
+    /// Samples in memory.
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.store.lock().unwrap().as_ref().map_or(0, |s| s.parts.iter().map(Vec::len).sum())
+    }
+    /// Everything, and how far the picture reaches.
+    #[cfg(test)]
+    pub fn taken(&self) -> (Taken, usize) {
+        let mut store = self.store.lock().unwrap().take().unwrap();
+        store.grow();
+        let (n, len) = (store.rising.frames(), store.len);
+        (Taken { name: String::new(), store, len, gain: 0.0, mic: false, room: None }, n)
     }
     fn pause(&self) {
         let mut s = self.store.lock().unwrap();
         self.hold.store(true, Relaxed);
         if let Some(s) = s.as_mut() {
-            s.joins.push(s.ch[0].len());
+            s.settle(false);
+            s.joins.push(s.len);
         }
     }
     fn go_on(&self, rested: Duration) {
@@ -161,8 +441,7 @@ impl Tap {
     /// What has come since this frame, channel by channel in turn.
     pub fn since(&self, from: usize) -> Vec<f32> {
         let s = self.store.lock().unwrap();
-        let Some(s) = s.as_ref() else { return vec![] };
-        (from..s.ch[0].len()).flat_map(|i| s.ch.iter().map(move |c| c[i])).collect()
+        s.as_ref().map(|s| s.since(from).flatten().copied().collect()).unwrap_or_default()
     }
     /// Loudest sample since the last question.
     fn level(&self) -> f32 {
@@ -197,19 +476,82 @@ pub struct Source {
     rate: u32,
     channels: usize,
     stream: Option<cpal::Stream>,
+    /// The one the computer plays on.
+    usual: bool,
+    id: Option<String>,
     #[cfg(any(windows, target_os = "linux"))]
     program: Option<programs::Capture>,
 }
 
-fn listen<T: cpal::SizedSample>(d: &cpal::Device, c: cpal::StreamConfig, tap: Arc<Tap>) -> Result<cpal::Stream, cpal::Error>
+/// Another rate for sound that comes in pieces: a curve through four samples.
+struct Fit { step: f64, at: f64, n: usize, last: Vec<f32> }
+
+impl Fit {
+    fn new(from: u32, to: u32, n: usize) -> Fit {
+        Fit { step: from as f64 / to as f64, at: 1.0, n, last: vec![0.0; 3 * n] }
+    }
+    fn run(&mut self, data: &[f32]) -> Vec<f32> {
+        let mut all = std::mem::take(&mut self.last);
+        all.extend_from_slice(data);
+        let (n, have) = (self.n, all.len() / self.n);
+        let mut out = vec![];
+        while self.at as usize + 2 < have {
+            let (i, t) = (self.at as usize, self.at.fract() as f32);
+            for c in 0..n {
+                let v = |k: usize| all[(i + k - 1) * n + c];
+                let (a, b, p, q) = (v(0), v(1), v(2), v(3));
+                out.push(b + 0.5 * t * (p - a + t * (2.0 * a - 5.0 * b + 4.0 * p - q + t * (3.0 * (b - p) + q - a))));
+            }
+            self.at += self.step;
+        }
+        // Three frames stay for the next piece.
+        let gone = have - 3;
+        self.at -= gone as f64;
+        self.last = all.split_off(gone * n);
+        out
+    }
+}
+
+fn listen<T: cpal::SizedSample>(d: &cpal::Device, c: cpal::StreamConfig, tap: Arc<Tap>, want: Option<u32>) -> Result<cpal::Stream, cpal::Error>
 where f32: cpal::FromSample<T> {
     let n = c.channels as usize;
-    let mut b = vec![];
+    let mut fit = want.filter(|w| *w != c.sample_rate).map(|w| Fit::new(c.sample_rate, w, n));
+    let bad = tap.clone();
+    let feed = Feeder::new(tap, n);
     d.build_input_stream(c, move |data: &[T], _: &cpal::InputCallbackInfo| {
-        b.clear();
-        b.extend(data.iter().map(|v| <f32 as cpal::FromSample<T>>::from_sample_(*v)));
-        tap.push(&b, n);
-    }, |_| {}, None)
+        let b: Vec<f32> = data.iter().map(|v| <f32 as cpal::FromSample<T>>::from_sample_(*v)).collect();
+        feed.give(match &mut fit { Some(f) => f.run(&b), None => b });
+    }, move |e| bad.told(&e), None)
+}
+
+/// Starts listening. `want`: the rate it must have, if a recording is running already. Gives the device's own rate and channels, too.
+fn open(kind: Kind, d: &cpal::Device, tap: &Arc<Tap>, want: Option<u32>) -> (Option<(u32, usize)>, Result<cpal::Stream, cpal::Error>) {
+    let mut is = None;
+    let r = (|| {
+        // Listening on a device for playing gives what it plays.
+        let c = if kind == Kind::Mic || cfg!(target_os = "linux") { d.default_input_config() } else { d.default_output_config() }?;
+        let f = c.sample_format();
+        #[allow(unused_mut)]
+        let mut c: cpal::StreamConfig = c.into();
+        is = Some((c.sample_rate, (c.channels as usize).min(2)));
+        // The sound server would bring it in lumps of seconds: the meters would stand still, and gaps would be seen where none are.
+        #[cfg(target_os = "linux")]
+        {
+            c.buffer_size = cpal::BufferSize::Fixed(c.sample_rate / 50);
+        }
+        let t = tap.clone();
+        let st = match f {
+            cpal::SampleFormat::F32 => listen::<f32>(d, c, t, want),
+            cpal::SampleFormat::I16 => listen::<i16>(d, c, t, want),
+            cpal::SampleFormat::I32 => listen::<i32>(d, c, t, want),
+            cpal::SampleFormat::U8 => listen::<u8>(d, c, t, want),
+            cpal::SampleFormat::U16 => listen::<u16>(d, c, t, want),
+            _ => Err(cpal::ErrorKind::UnsupportedConfig.into()),
+        }?;
+        st.play()?;
+        Ok(st)
+    })();
+    (is, r)
 }
 
 type Ring = Mutex<VecDeque<[f32; 2]>>;
@@ -307,7 +649,7 @@ impl Ears {
 
 impl Source {
     fn new(kind: Kind, name: String, sub: &str) -> Source {
-        Source { kind, name, sub: sub.into(), chosen: false, problem: None, level: 0.0, quiet: 1e9, best: 0.0, least: 1.0, gain: 0.0, room: None, seen: 0, idle: 1.0, chain: None, window: VecDeque::new(), rising: Rising::default(), tap: Arc::default(), rate: 48000, channels: 2, stream: None, #[cfg(any(windows, target_os = "linux"))] program: None }
+        Source { kind, name, sub: sub.into(), chosen: false, problem: None, level: 0.0, quiet: 1e9, best: 0.0, least: 1.0, gain: 0.0, room: None, seen: 0, idle: 1.0, chain: None, window: VecDeque::new(), rising: Rising::default(), tap: Arc::default(), rate: 48000, channels: 2, stream: None, usual: false, id: None, #[cfg(any(windows, target_os = "linux"))] program: None }
     }
     fn device(kind: Kind, d: &cpal::Device, usual: bool) -> Source {
         let name = d.description().map(|d| d.name().trim_start_matches("Monitor of ").to_string()).unwrap_or_else(|_| "Unknown device".into());
@@ -318,30 +660,11 @@ impl Source {
             _ => "Everything played on this device",
         };
         let mut s = Source::new(kind, name, sub);
-        let r = (|| {
-            // Listening on a device for playing gives what it plays.
-            let c = if kind == Kind::Mic || cfg!(target_os = "linux") { d.default_input_config() } else { d.default_output_config() }?;
-            let f = c.sample_format();
-            #[allow(unused_mut)]
-            let mut c: cpal::StreamConfig = c.into();
-            (s.rate, s.channels) = (c.sample_rate, (c.channels as usize).min(2));
-            // The sound server would bring it in lumps of seconds: the meters would stand still, and gaps would be seen where none are.
-            #[cfg(target_os = "linux")]
-            {
-                c.buffer_size = cpal::BufferSize::Fixed(c.sample_rate / 50);
-            }
-            let t = s.tap.clone();
-            let st = match f {
-                cpal::SampleFormat::F32 => listen::<f32>(d, c, t),
-                cpal::SampleFormat::I16 => listen::<i16>(d, c, t),
-                cpal::SampleFormat::I32 => listen::<i32>(d, c, t),
-                cpal::SampleFormat::U8 => listen::<u8>(d, c, t),
-                cpal::SampleFormat::U16 => listen::<u16>(d, c, t),
-                _ => Err(cpal::ErrorKind::UnsupportedConfig.into()),
-            }?;
-            st.play()?;
-            Ok::<_, cpal::Error>(st)
-        })();
+        (s.usual, s.id) = (usual && kind == Kind::Speakers, d.id().ok().map(|i| i.to_string()));
+        let (is, r) = open(kind, d, &s.tap, None);
+        if let Some(is) = is {
+            (s.rate, s.channels) = is;
+        }
         match r {
             Ok(st) => s.stream = Some(st),
             Err(e) => s.problem = Some(match e.kind() {
@@ -369,6 +692,9 @@ pub struct Recorder {
     off: Arc<AtomicBool>,
     /// Seconds.
     pub marks: Vec<f64>,
+    guard: Option<guard::Guard>,
+    /// After Stop: what went wrong, in one sentence.
+    pub report: String,
     /// The sound check began then.
     pub checking: Option<Instant>,
     /// Learning the noise of the room since then.
@@ -419,7 +745,7 @@ fn heard(h: &cpal::Host) -> Vec<(cpal::Device, bool)> {
 
 impl Recorder {
     pub fn new() -> Recorder {
-        let mut r = Recorder { list: vec![], since: None, finding: None, found: String::new(), separate: false, keep_in: kept::folder(), keeper: None, clock: Arc::default(), off: Arc::default(), marks: vec![], checking: None, learning: None, before: false, open_options: false, loud: 0.0, ears_on: false, ears_volume: 60.0, ears_note: String::new(), ears: None, chain_of: None, dials: Default::default(), needles: Default::default(), visual: Visual::default(), view: vec![], #[cfg(any(windows, target_os = "linux"))] watch: Some(programs::Watch::start()) };
+        let mut r = Recorder { list: vec![], since: None, finding: None, found: String::new(), separate: false, keep_in: kept::folder(), keeper: None, clock: Arc::default(), off: Arc::default(), marks: vec![], guard: None, report: String::new(), checking: None, learning: None, before: false, open_options: false, loud: 0.0, ears_on: false, ears_volume: 60.0, ears_note: String::new(), ears: None, chain_of: None, dials: Default::default(), needles: Default::default(), visual: Visual::default(), view: vec![], #[cfg(any(windows, target_os = "linux"))] watch: Some(programs::Watch::start()) };
         r.scan();
         r
     }
@@ -435,7 +761,7 @@ impl Recorder {
         list[0].chosen = true;
         list[3].chosen = true;
         list[4].problem = Some("Another program uses it alone".into());
-        let mut r = Recorder { list, since: None, finding: None, found: String::new(), separate: false, keep_in: None, keeper: None, clock: Arc::default(), off: Arc::default(), marks: vec![], checking: None, learning: None, before: false, open_options: false, loud: 0.0, ears_on: false, ears_volume: 60.0, ears_note: String::new(), ears: None, chain_of: None, dials: Default::default(), needles: Default::default(), visual: Visual::default(), view: vec![], #[cfg(any(windows, target_os = "linux"))] watch: None };
+        let mut r = Recorder { list, since: None, finding: None, found: String::new(), separate: false, keep_in: None, keeper: None, clock: Arc::default(), off: Arc::default(), marks: vec![], guard: None, report: String::new(), checking: None, learning: None, before: false, open_options: false, loud: 0.0, ears_on: false, ears_volume: 60.0, ears_note: String::new(), ears: None, chain_of: None, dials: Default::default(), needles: Default::default(), visual: Visual::default(), view: vec![], #[cfg(any(windows, target_os = "linux"))] watch: None };
         let d = crate::sound::demo(4.0);
         for i in 0..60 {
             let a = 80000 + i * 882;
@@ -522,11 +848,10 @@ impl Recorder {
     /// The picture of what has been recorded so far: exactly what is being kept, also after a pause.
     fn grow(&mut self) {
         for s in self.list.iter_mut() {
-            match s.tap.store.lock().unwrap().as_ref() {
+            match s.tap.store.lock().unwrap().as_mut() {
                 Some(st) => {
-                    let from = s.rising.frames().min(st.ch[0].len());
-                    let new: Vec<&[f32]> = st.ch.iter().map(|c| &c[from..]).collect();
-                    s.rising.more(&new, st.rate);
+                    st.grow();
+                    s.rising.clone_from(&st.rising);
                 }
                 None if self.keep_in.is_some() && s.rising.frames() > 0 => s.rising = Rising::default(),
                 None => {}
@@ -541,8 +866,8 @@ impl Recorder {
     pub fn demo_running() -> Recorder {
         let mut r = Recorder::demo();
         let d = crate::sound::demo(75.0);
-        r.list[0].rising.more(&[&d.ch[0].data, &d.ch[1].data], d.rate);
-        r.list[3].rising.more(&[&d.ch[0].data.iter().enumerate().map(|(i, v)| if i / 90000 % 3 == 1 { v * 0.8 } else { 0.0 }).collect::<Vec<f32>>()], d.rate);
+        r.list[0].rising.more(&d.ch[0].data.iter().zip(d.ch[1].data.iter()).flat_map(|(a, b)| [*a, *b]).collect::<Vec<f32>>(), 2, d.rate);
+        r.list[3].rising.more(&d.ch[0].data.iter().enumerate().map(|(i, v)| if i / 90000 % 3 == 1 { v * 0.8 } else { 0.0 }).collect::<Vec<f32>>(), 1, d.rate);
         let start = Instant::now() - Duration::from_secs_f64(75.0);
         r.since = Some(start);
         *r.clock.lock().unwrap() = Clock { start: Some(start), ended: None, ..Clock::default() };
@@ -611,13 +936,17 @@ impl Recorder {
             now
         };
         for s in &mut self.list {
+            if self.since.is_none() && s.stream.is_some() && s.tap.lost.swap(false, Relaxed) {
+                s.stream = None;
+                s.problem = Some("It went away. Press \"Look for devices again\"".into());
+            }
             #[allow(unused_mut)]
             let mut l = s.tap.level();
             #[cfg(any(windows, target_os = "linux"))]
             if let Kind::Program(p) = s.kind {
                 l = l.max(peaks.iter().find(|n| n.0 == p).map_or(0.0, |n| n.2));
-                if let Some(e) = s.program.as_ref().and_then(|c| c.problem()) {
-                    s.problem = Some(e);
+                if let Some(c) = &s.program {
+                    s.problem = c.problem();
                 }
             }
             s.quiet = if l > 0.004 { 0.0 } else { s.quiet + dt };
@@ -716,6 +1045,12 @@ impl Recorder {
             // Not in the window's own turn: a window made small may rest.
             std::thread::spawn(move || by_itself(taps, &clock, &off, &o));
         }
+        let list: Vec<guard::Guarded> = self.list.iter_mut().filter(|s| s.chosen && s.stream.is_some()).map(|s| guard::Guarded { tap: s.tap.clone(), kind: s.kind, usual: s.usual, id: s.id.clone(), rate: s.rate, stream: s.stream.take(), told: 0 }).collect();
+        if self.keep_in.is_some() || !list.is_empty() {
+            self.guard = Some(guard::Guard::start(list));
+        }
+        self.list.iter().for_each(|s| s.tap.log.lock().unwrap().clear());
+        self.report.clear();
         self.since = Some(now);
         self.finding = None;
         self.found.clear();
@@ -778,34 +1113,76 @@ impl Recorder {
     pub fn trouble(&self) -> Option<String> {
         self.keeper.as_ref()?.problem.lock().unwrap().clone()
     }
-    /// The recorded sounds with their levels, all of the same length, and their safety copies.
-    pub fn stop(&mut self) -> (Vec<Track>, Vec<Option<Kept>>) {
+    /// What the user should know at once: a device that is gone, or a long silence.
+    pub fn worry(&self) -> Option<String> {
+        if self.since.is_none() || self.waiting() || self.paused() {
+            return None;
+        }
+        let secs = self.seconds() as f32;
+        self.list.iter().filter(|s| s.chosen).find_map(|s| if s.tap.away.load(Relaxed) {
+            Some(format!("{} went away. The recording goes on with silence and continues as soon as it is back.", s.name))
+        } else if s.kind != Kind::Mic && s.quiet.min(secs) > 15.0 {
+            Some(format!("Nothing has been heard from {} for {}. Is it still playing?", s.name, crate::picture::clock(s.quiet.min(secs) as f64, 0)))
+        } else { None })
+    }
+    /// Writes down what happened, and keeps a short version for the line of remarks.
+    fn tell(&mut self, lines: Vec<(f64, String)>) {
+        let mut text = format!("The last recording with {} {}, {} long\r\n\r\n", crate::NAME, env!("CARGO_PKG_VERSION"), crate::picture::clock(self.seconds(), 0));
+        if lines.is_empty() {
+            text += "Nothing unusual happened.\r\n";
+        }
+        lines.iter().for_each(|(t, l)| text += &format!("{}  {l}\r\n", crate::picture::clock(*t, 1)));
+        if let Some(f) = self.keep_in.as_ref().and_then(|f| f.parent()) {
+            let _ = std::fs::write(f.join("last-recording.txt"), text);
+        }
+        if let Some((t, l)) = lines.first() {
+            let more = if lines.len() > 1 { format!(" {} more in SonusMedicusData/last-recording.txt.", lines.len() - 1) } else { String::new() };
+            self.report = format!("At {}: {l}{more}", crate::picture::clock(*t, 0));
+        }
+    }
+    /// How many seconds the disk can still hold.
+    pub fn room_left(&self) -> Option<u64> {
+        self.keeper.as_ref().map(|k| k.left.load(Relaxed)).filter(|s| *s < u64::MAX)
+    }
+    /// The same as `stop`, with the sounds put together.
+    fn stop_all(&mut self) -> (Vec<Track>, Vec<Option<Kept>>) {
+        let (list, mut copies) = self.stop();
+        let none = list.len().saturating_sub(copies.len());
+        copies.extend((0..none).map(|_| None));
+        (list.into_iter().zip(&mut copies).map(|(t, k)| t.track(k.as_mut()).unwrap()).collect(), copies)
+    }
+    /// The recorded sources with their levels, all of the same length, and their safety copies.
+    pub fn stop(&mut self) -> (Vec<Taken>, Vec<Option<Kept>>) {
         let Some(_) = self.since.take() else { return (vec![], vec![]) };
         let copies = self.keeper.take().map(Keeper::finish).unwrap_or_default();
         self.off.store(true, Relaxed);
+        self.guard = None;
         let secs = self.seconds();
         let mut out = vec![];
+        let mut lines: Vec<(f64, String)> = vec![];
         for s in self.list.iter_mut() {
             #[cfg(any(windows, target_os = "linux"))]
             {
                 s.program = None;
             }
-            if let Some(mut st) = s.tap.store.lock().unwrap().take() {
-                let len = (secs * st.rate as f64) as usize;
-                st.ch.iter_mut().for_each(|c| c.resize(len, 0.0));
-                // Softly over the place of a pause.
-                let soft = st.rate as usize / 200;
-                for j in st.joins.iter().filter(|j| **j >= soft && **j + soft <= len) {
-                    for c in &mut st.ch {
-                        for i in 0..soft {
-                            c[j + i] *= i as f32 / soft as f32;
-                            c[j - 1 - i] *= i as f32 / soft as f32;
-                        }
-                    }
-                }
-                out.push(Track { name: s.name.clone(), sound: Sound::new(st.rate, st.ch), gain: s.gain, mic: s.kind == Kind::Mic, room: s.room.clone() });
+            lines.append(&mut s.tap.log.lock().unwrap().iter().map(|(t, l)| (*t, format!("{}: {l}", s.name))).collect());
+            if let Some(mut store) = s.tap.store.lock().unwrap().take() {
+                store.settle(false);
+                // A pause of the user is no fault; neither is what comes after the end.
+                let missing = ((secs * store.rate as f64) as usize).saturating_sub(store.len);
+                store.holes.nothing(missing);
+                store.holes.end(store.rate);
+                let rate = store.rate as f64;
+                lines.extend(store.holes.found.iter().filter(|h| s.kind != Kind::Mic && !store.joins.iter().any(|j| (h.0..=h.0 + h.1).contains(j))).map(|(a, n, broken)| {
+                    let long = if *n as f64 / rate < 10.0 { format!("{:.2} seconds", *n as f64 / rate) } else { crate::picture::clock(*n as f64 / rate, 0) };
+                    (*a as f64 / rate, format!("{}: {} for {long}.", s.name, if *broken { "the sound broke off and was silent" } else { "silence" }))
+                }));
+                let len = (secs * store.rate as f64) as usize;
+                out.push(Taken { name: s.name.clone(), store, len, gain: s.gain, mic: s.kind == Kind::Mic, room: s.room.clone() });
             }
         }
+        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.tell(lines);
         // It waited for a sound that never came.
         if out.is_empty() {
             copies.into_iter().flatten().for_each(Kept::delete);
@@ -997,7 +1374,7 @@ pub fn mix(list: &[(String, Sound)]) -> Option<Sound> {
 /// The sound of single programs (Windows 10 version 2004 and later).
 #[cfg(windows)]
 mod win {
-    use super::Tap;
+    use super::{Feeder, Tap};
     use std::mem::ManuallyDrop;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::{mpsc, Arc, Mutex};
@@ -1147,7 +1524,7 @@ mod win {
         }
     }
 
-    unsafe fn run(pid: u32, tap: &Tap, stop: &AtomicBool) -> Result<()> {
+    unsafe fn run(pid: u32, feed: &Feeder, stop: &AtomicBool, problem: &Mutex<Option<String>>) -> Result<()> {
         let f = WAVEFORMATEX { wFormatTag: 3, nChannels: 2, nSamplesPerSec: 48000, nAvgBytesPerSec: 48000 * 8, nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -1159,14 +1536,15 @@ mod win {
             // Windows keeps only a few hundredths of a second: whoever comes late loses sound.
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
             c.Start()?;
+            *problem.lock().unwrap() = None;
             while !stop.load(Relaxed) {
                 while get.GetNextPacketSize()? > 0 {
                     let (mut data, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                     get.GetBuffer(&mut data, &mut n, &mut flags, None, None)?;
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                        tap.push(&vec![0.0; n as usize * 2], 2);
+                        feed.give(vec![0.0; n as usize * 2]);
                     } else {
-                        tap.push(std::slice::from_raw_parts(data.cast::<f32>(), n as usize * 2), 2);
+                        feed.give(std::slice::from_raw_parts(data.cast::<f32>(), n as usize * 2).to_vec());
                     }
                     get.ReleaseBuffer(n)?;
                 }
@@ -1181,8 +1559,16 @@ mod win {
             let (stop, problem) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
             let (s, p) = (stop.clone(), problem.clone());
             let thread = std::thread::spawn(move || {
-                if let Err(e) = unsafe { run(pid, &tap, &s) } {
-                    *p.lock().unwrap() = Some(format!("Cannot be recorded alone ({:#010x}). Choose \"Everything the computer plays\"", e.code().0));
+                // It may have been interrupted only: again and again, until the recording ends.
+                let feed = Feeder::new(tap.clone(), 2);
+                while let Err(e) = unsafe { run(pid, &feed, &s, &p) } {
+                    if p.lock().unwrap().replace(format!("Cannot be recorded alone ({:#010x}). Choose \"Everything the computer plays\"", e.code().0)).is_none() {
+                        tap.note("The connection to the program broke.");
+                    }
+                    for _ in 0..10 {
+                        if s.load(Relaxed) { return }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             });
             Capture { stop, problem, thread: Some(thread) }
@@ -1199,6 +1585,37 @@ mod win {
             }
         }
     }
+}
+
+/// Records what the computer plays, without a window. Opens no microphone. `stall`: for tests, every two seconds nothing can be
+/// stored for so many seconds.
+pub fn unseen(secs: f64, stall: f64) -> Result<(Sound, String), String> {
+    let d = heard(&cpal::default_host()).into_iter().find(|d| d.1).ok_or("Nothing to listen to.")?.0;
+    let mut s = Source::device(Kind::Speakers, &d, true);
+    if let Some(e) = s.problem { return Err(e) }
+    s.chosen = true;
+    let mut r = Recorder { list: vec![s], keep_in: kept::folder(), ..Recorder::demo() };
+    let mut o = Options::default();
+    r.start(&o);
+    let mut said = None;
+    let mut next = 2.0;
+    while r.seconds() < secs {
+        if stall > 0.0 && r.seconds() > next {
+            next += 2.0;
+            let _held = r.list[0].tap.store.lock().unwrap();
+            std::thread::sleep(Duration::from_secs_f64(stall));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        r.step(0.05, &mut o);
+        let w = r.worry();
+        if w.is_some() != said.is_some() {
+            println!("{:.1} s: {}", r.seconds(), w.as_deref().unwrap_or("all well again"));
+            said = w;
+        }
+    }
+    let (mut l, copies) = r.stop_all();
+    copies.into_iter().flatten().for_each(Kept::delete);
+    Ok((l.remove(0).sound, r.report))
 }
 
 /// Plays a tone nobody can hear (80 dB below full loudness) and records it: from the speakers and from this program alone.
@@ -1225,7 +1642,7 @@ pub fn selftest() -> Result<String, String> {
     let problems: Vec<String> = r.list.iter().filter_map(|s| s.problem.clone()).collect();
     let mut text = String::new();
     let mut good = problems.is_empty();
-    for Track { name: n, sound: s, .. } in r.stop().0 {
+    for Track { name: n, sound: s, .. } in r.stop_all().0 {
         // Strength and phase of the 1000 Hz tone in this 50th of a second.
         let at = |i: usize| {
             let (n, from) = (s.rate as usize / 50, i * s.rate as usize / 50);
@@ -1251,21 +1668,26 @@ mod tests {
     fn gaps_become_silence_and_all_have_one_length() {
         let t = Tap::default();
         let ago = Instant::now() - std::time::Duration::from_secs(1);
-        *t.store.lock().unwrap() = Some(Store { ch: vec![vec![]; 2], start: ago, last: ago, rate: 1000, joins: vec![] });
+        *t.store.lock().unwrap() = Some(Store::new(1000, 2, ago));
         t.push(&[0.5, -0.5].repeat(100), 2);
+        t.store.lock().unwrap().as_mut().unwrap().settle(true);
         // A clock that runs behind, without a pause: nothing is put in.
         t.store.lock().unwrap().as_mut().unwrap().start = ago - std::time::Duration::from_secs(1);
         t.push(&[], 2);
-        let s = t.store.lock().unwrap().take().unwrap();
-        assert!((999..1100).contains(&s.ch[0].len()));
-        assert_eq!((s.ch[0][10], *s.ch[0].last().unwrap(), *s.ch[1].last().unwrap()), (0.0, 0.5, -0.5));
+        let mut s = t.store.lock().unwrap().take().unwrap();
+        s.settle(false);
+        assert!((999..1100).contains(&s.len));
+        let p = &s.parts[0];
+        assert_eq!((p[10], &p[p.len() - 2..]), (0.0, &[0.5, -0.5][..]));
     }
     /// Feeds a tap like a sound card does, in real time.
     fn feed(t: &Arc<Tap>, secs: f32, k: f32) {
+        let now = Instant::now();
         for i in 0..(secs * 100.0) as usize {
             let b: Vec<f32> = (0..80).map(|j| ((i * 80 + j) as f32 * 0.7).sin() * k).collect();
+            // By the clock: a short sleep can take half as long again.
+            std::thread::sleep(Duration::from_millis(10 * (i as u64 + 1)).saturating_sub(now.elapsed()));
             t.push(&b, 1);
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
     fn one() -> (Recorder, Arc<Tap>) {
@@ -1284,7 +1706,7 @@ mod tests {
         assert!(!r.waiting() && !r.ended());
         feed(&t, 1.6, 0.0005);
         assert!(r.ended());
-        let (l, _) = r.stop();
+        let (l, _) = r.stop_all();
         let s = &l[0].sound;
         let first = s.ch[0].data.iter().position(|v| v.abs() > 0.1).unwrap() as f32 / 8000.0;
         let last = s.ch[0].data.iter().rposition(|v| v.abs() > 0.1).unwrap() as f32 / 8000.0;
@@ -1311,7 +1733,7 @@ mod tests {
         feed(&t, 0.5, 0.1);
         assert!(!r.waiting());
         r.step(0.0, &mut o);
-        let kept = r.list[0].tap.store.lock().unwrap().as_ref().unwrap().ch[0].len();
+        let kept = r.list[0].tap.store.lock().unwrap().as_ref().unwrap().len;
         assert!(r.risings()[0].0.frames() > 8000 / 2 && r.risings()[0].0.frames() <= kept);
         r.stop();
     }
@@ -1352,7 +1774,7 @@ mod tests {
         let now = Instant::now();
         feed(&t, 0.4, 0.2);
         let second = now.elapsed().as_secs_f64();
-        let (l, _) = r.stop();
+        let (l, _) = r.stop_all();
         let s = &l[0].sound;
         assert!(s.loudest(0..s.len()) < 0.21, "the pause was recorded");
         assert!((s.seconds(s.len()) - at - second).abs() < 0.05, "{} of {at} + {second}", s.seconds(s.len()));
@@ -1367,13 +1789,13 @@ mod tests {
         // Nothing comes for a while, as when a player stops: that time counts, too.
         std::thread::sleep(Duration::from_millis(400));
         r.start(&o);
-        let s = r.stop().0.remove(0).sound;
+        let s = r.stop_all().0.remove(0).sound;
         let end = s.ch[0].data.iter().rposition(|v| *v != 0.0).unwrap() as f64 / 8000.0;
         eprintln!("before: {:.2} s, sound until {end:.2}", s.seconds(s.len()));
         assert!((s.seconds(s.len()) - 1.0).abs() < 0.05 && (end - 0.6).abs() < 0.1);
         // Switched off: nothing from before.
         r.start(&Options::default());
-        assert!(r.stop().0[0].sound.len() < 400);
+        assert!(r.stop_all().0[0].sound.len() < 400);
     }
     #[test]
     fn headphones_hear_the_microphone() {
@@ -1440,6 +1862,93 @@ mod tests {
         assert!(worst < 0.005, "{worst}");
         let loud = Sound::new(1000, vec![vec![0.9; 10]]);
         assert!(mix(&[("a".into(), loud.clone()), ("b".into(), loud)]).unwrap().loudest(0..10) <= 1.0);
+    }
+    /// Sound of one device, packet by packet of 10 ms, in a time that is only calculated. `heard`: when this packet is taken, in ms, if
+    /// it was ready at that time; None: it never comes.
+    fn simulate(packets: usize, drift: f64, heard: impl Fn(f64) -> Option<f64>) -> (Store, Vec<f32>) {
+        let begin = Instant::now();
+        let mut s = Store::new(8000, 1, begin);
+        let (mut all, mut last) = (vec![], 0f64);
+        for i in 0..packets {
+            let ready = (i + 1) as f64 * 10.0 * (1.0 + drift);
+            let b: Vec<f32> = (0..80).map(|j| ((i * 80 + j) as f32 * 0.3).sin() * 0.3 + 0.35).collect();
+            if let Some(at) = heard(ready) {
+                last = last.max(at);
+                s.take(&b, begin + Duration::from_secs_f64(last / 1000.0));
+                all.extend(b);
+            }
+        }
+        (s, all)
+    }
+    /// The computer stands still for a moment, and then everything comes at once: nothing is missing, so nothing may be put in.
+    #[test]
+    fn a_late_burst_adds_no_silence() {
+        let stall = |list: &'static [(f64, f64)]| move |t: f64| Some(list.iter().find(|s| t >= s.0 && t < s.1).map_or(t, |s| s.1));
+        // One stall; a second one while the first is being caught up with; several; clocks that drift apart for 20 minutes before.
+        for (n, drift, list) in [(300, 0.0, &[(1000.0, 1230.0)][..]), (300, 0.0, &[(1000.0, 1230.0), (1240.0, 1600.0)]), (600, 0.0, &[(1000.0, 1120.0), (1130.0, 1250.0), (1300.0, 1420.0), (3000.0, 3390.0)]), (120_000, 0.0002, &[(1_190_000.0, 1_190_250.0)])] {
+            let (mut s, all) = simulate(n, drift, stall(list));
+            s.settle(false);
+            assert!(s.len == all.len() && s.holes.found.is_empty(), "{list:?}: {} instead of {}, {:?}", s.len, all.len(), s.holes.found);
+            assert!(n > 1000 || s.since(0).flatten().eq(all.iter()));
+        }
+        // It ends in the middle of it.
+        let (mut s, all) = simulate(100, 0.0, |t| Some(if t > 800.0 { 1200.0 } else { t }));
+        s.settle(false);
+        assert_eq!(s.len, all.len());
+    }
+    /// A source that really stops for a while: the silence has the right length, also when the clocks have drifted apart.
+    #[test]
+    fn a_real_break_keeps_its_length() {
+        for (n, drift, a, b) in [(300, 0.0, 1000.0, 1300.0), (300, 0.0, 0.0, 700.0), (120_000, 0.0002, 1_190_000.0, 1_193_000.0), (120_000, -0.0002, 1_190_000.0, 1_190_300.0)] {
+            let (mut s, all) = simulate(n, drift, |t| (t < a || t > b).then_some(t));
+            s.settle(false);
+            let silent = (s.len - all.len()) as f64 / 8.0;
+            assert!((silent - (b - a)).abs() < 25.0, "{silent} ms instead of {}", b - a);
+        }
+    }
+    #[test]
+    fn holes_are_found_and_told() {
+        let (mut r, t) = one();
+        r.list[0].kind = Kind::Speakers;
+        r.start(&Options::default());
+        let tone = |n: usize, k: f32| (0..n).map(|i| (i as f32 * 0.3).sin() * k).collect::<Vec<f32>>();
+        // Breaks off for a quarter of a second; fades out before a pause; then long silence.
+        t.push(&tone(8000, 0.3), 1);
+        t.push(&[0.0; 2000], 1);
+        t.push(&tone(4000, 0.3), 1);
+        t.push(&(0..8000).map(|i| (i as f32 * 0.3).sin() * 0.3 * (1.0 - i as f32 / 8000.0).powi(4)).collect::<Vec<_>>(), 1);
+        t.push(&[0.0; 16000], 1);
+        t.push(&tone(800, 0.3), 1);
+        t.told(&cpal::ErrorKind::Xrun.into());
+        assert!(!t.lost.load(Relaxed));
+        t.told(&cpal::ErrorKind::DeviceNotAvailable.into());
+        assert!(t.lost.load(Relaxed));
+        {
+            let s = t.store.lock().unwrap();
+            let f = &s.as_ref().unwrap().holes.found;
+            assert!(f.len() == 1 && f[0].2 && (f[0].0 as i32 - 8000).abs() < 4 && (f[0].1 as i32 - 2000).abs() < 4, "{f:?}");
+        }
+        r.stop();
+        assert!(r.report.contains("more in") || r.report.contains("broke off"), "{}", r.report);
+    }
+    #[test]
+    fn another_rate_in_pieces() {
+        let wave = |i: usize, rate: f32| (std::f32::consts::TAU * 1000.0 * i as f32 / rate).sin() * 0.5;
+        let all: Vec<f32> = (0..44100).flat_map(|i| [wave(i, 44100.0), -wave(i, 44100.0)]).collect();
+        let mut f = Fit::new(44100, 48000, 2);
+        let mut out = vec![];
+        let mut at = 0;
+        for n in [2, 880, 882, 20, 4000].into_iter().cycle() {
+            let e = (at + n).min(all.len());
+            out.extend(f.run(&all[at..e]));
+            at = e;
+            if at == all.len() { break }
+        }
+        assert!((out.len() as i32 / 2 - 48000).abs() < 5, "{}", out.len() / 2);
+        // Two frames late at the old rate; no seam between the pieces.
+        let late = 2.0 * 48000.0 / 44100.0;
+        let worst = (100..47900).map(|i| { let w = (std::f64::consts::TAU * 1000.0 * (i as f64 - late) / 48000.0).sin() as f32 * 0.5; (out[i * 2] - w).abs().max((out[i * 2 + 1] + w).abs()) }).fold(0.0, f32::max);
+        assert!(worst < 0.002, "{worst}");
     }
     #[test]
     fn find_prefers_the_program() {
