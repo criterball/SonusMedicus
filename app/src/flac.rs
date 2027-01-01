@@ -4,7 +4,6 @@ use md5::{Digest, Md5};
 use std::io::{Seek, SeekFrom, Write};
 
 const BLOCK: usize = 4096;
-const BITS: u32 = 24;
 
 #[derive(Default)]
 struct Bits {
@@ -129,7 +128,7 @@ fn fit(x: &[i64]) -> Vec<(Vec<i32>, u32)> {
     out
 }
 
-fn part(mut x: Vec<i64>, bits: u32) -> Part {
+fn part(mut x: Vec<i64>, bits: u32, hard: bool) -> Part {
     let or = x.iter().fold(0, |a, v| a | v);
     let wasted = if or == 0 { 0 } else { or.trailing_zeros() };
     x.iter_mut().for_each(|v| *v >>= wasted);
@@ -155,7 +154,7 @@ fn part(mut x: Vec<i64>, bits: u32) -> Part {
         attempt(Kind::Fixed(order), order, d.clone(), 0);
         d = d.windows(2).map(|w| w[1] - w[0]).collect();
     }
-    if x.len() > 64 {
+    if hard && x.len() > 64 {
         for (c, shift) in fit(&x) {
             let o = c.len();
             let rest = (o..x.len()).map(|i| x[i] - (c.iter().enumerate().map(|(j, c)| *c as i64 * x[i - 1 - j]).sum::<i64>() >> shift)).collect();
@@ -200,13 +199,13 @@ impl Part {
     }
 }
 
-fn frame(ch: &[Vec<i64>], rate: u32, number: u32) -> Vec<u8> {
+fn frame(ch: &[Vec<i64>], rate: u32, number: u32, bits: u32, hard: bool) -> Vec<u8> {
     let n = ch[0].len();
-    let mut parts: Vec<Part> = ch.iter().map(|c| part(c.clone(), BITS)).collect();
+    let mut parts: Vec<Part> = ch.iter().map(|c| part(c.clone(), bits, hard)).collect();
     let mut way = ch.len() as u64 - 1;
     if ch.len() == 2 {
-        let side = part(ch[0].iter().zip(&ch[1]).map(|(l, r)| l - r).collect(), BITS + 1);
-        let mid = part(ch[0].iter().zip(&ch[1]).map(|(l, r)| (l + r) >> 1).collect(), BITS);
+        let side = part(ch[0].iter().zip(&ch[1]).map(|(l, r)| l - r).collect(), bits + 1, hard);
+        let mid = part(ch[0].iter().zip(&ch[1]).map(|(l, r)| (l + r) >> 1).collect(), bits, hard);
         let (l, r) = (parts[0].cost, parts[1].cost);
         let costs = [(l + r, 1), (l + side.cost, 8), (side.cost + r, 9), (mid.cost + side.cost, 10)];
         way = costs.iter().min().unwrap().1;
@@ -222,7 +221,7 @@ fn frame(ch: &[Vec<i64>], rate: u32, number: u32) -> Vec<u8> {
     b.put(if n == BLOCK { 12 } else { 7 }, 4);
     b.put(match rate { 88200 => 1, 176400 => 2, 192000 => 3, 8000 => 4, 16000 => 5, 22050 => 6, 24000 => 7, 32000 => 8, 44100 => 9, 48000 => 10, 96000 => 11, _ => 0 }, 4);
     b.put(way, 4);
-    b.put(6 << 1, 4);
+    b.put(if bits == 16 { 4 << 1 } else { 6 << 1 }, 4);
     // The number of the block, written like a letter in UTF-8.
     if number < 0x80 {
         b.put(number as u64, 8);
@@ -247,14 +246,16 @@ fn frame(ch: &[Vec<i64>], rate: u32, number: u32) -> Vec<u8> {
     b.out
 }
 
-/// `get(channel, sample)` gives whole numbers of 24 bits; `step` hears how far it is and may stop it.
-pub fn write(w: &mut (impl Write + Seek), channels: usize, len: usize, rate: u32, get: impl Fn(usize, usize) -> i32 + Sync, mut step: impl FnMut(usize) -> Result<(), String>) -> Result<(), String> {
+/// `more`: blocks for title and picture, ready made. `get(channel, sample)` gives whole numbers of 16 or 24 `bits`; `hard`: takes more time for a smaller file; `step` hears how far it is and may stop it.
+#[allow(clippy::too_many_arguments)]
+pub fn write(w: &mut (impl Write + Seek), channels: usize, len: usize, rate: u32, bits: u32, hard: bool, more: &[u8], get: impl Fn(usize, usize) -> i32 + Sync, mut step: impl FnMut(usize) -> Result<(), String>) -> Result<(), String> {
     let bad = |e: std::io::Error| e.to_string();
     if !(1..=8).contains(&channels) || rate >= 1 << 20 {
         return Err("FLAC cannot hold this kind of sound (8 channels at most).".into());
     }
     let start = w.stream_position().map_err(bad)?;
     w.write_all(&[0; 42]).map_err(bad)?;
+    w.write_all(more).map_err(bad)?;
     let mut sum = Md5::new();
     let (mut small, mut large) = (usize::MAX, 0);
     let total = len.div_ceil(BLOCK);
@@ -266,7 +267,7 @@ pub fn write(w: &mut (impl Write + Seek), channels: usize, len: usize, rate: u32
             let get = &get;
             let work: Vec<_> = blocks.chunks(4).map(|c| s.spawn(move || c.iter().map(|b| {
                 let ch: Vec<Vec<i64>> = (0..channels).map(|c| (b * BLOCK..((b + 1) * BLOCK).min(len)).map(|i| get(c, i) as i64).collect()).collect();
-                frame(&ch, rate, *b as u32)
+                frame(&ch, rate, *b as u32, bits, hard)
             }).collect())).collect();
             work.into_iter().map(|t| t.join().expect("FLAC block")).collect()
         });
@@ -275,18 +276,18 @@ pub fn write(w: &mut (impl Write + Seek), channels: usize, len: usize, rate: u32
             large = large.max(f.len());
             w.write_all(f).map_err(bad)?;
         }
-        let raw: Vec<u8> = (first * BLOCK..((first + group) * BLOCK).min(len)).flat_map(|i| (0..channels).flat_map(move |c| [c; 1]).map(move |c| (i, c))).flat_map(|(i, c)| { let b = get(c, i).to_le_bytes(); [b[0], b[1], b[2]] }).collect();
+        let raw: Vec<u8> = (first * BLOCK..((first + group) * BLOCK).min(len)).flat_map(|i| (0..channels).flat_map(move |c| [c; 1]).map(move |c| (i, c))).flat_map(|(i, c)| { get(c, i).to_le_bytes().into_iter().take(bits as usize / 8) }).collect();
         sum.update(&raw);
     }
     let mut b = Bits::default();
-    b.out.extend(b"fLaC\x80\0\0\x22");
+    b.out.extend(if more.is_empty() { b"fLaC\x80\0\0\x22" } else { b"fLaC\0\0\0\x22" });
     b.put(BLOCK as u64, 16);
     b.put(BLOCK as u64, 16);
     b.put(small as u64, 24);
     b.put(large as u64, 24);
     b.put(rate as u64, 20);
     b.put(channels as u64 - 1, 3);
-    b.put(BITS as u64 - 1, 5);
+    b.put(bits as u64 - 1, 5);
     b.put(len as u64 >> 32, 4);
     b.put(len as u64, 32);
     b.out.extend(sum.finalize());

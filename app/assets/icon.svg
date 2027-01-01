@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- SonusMedicus: a warmly lit needle meter above a sound. Brother of the DiscusMedicus icon. Own drawing. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a3140"/><stop offset="1" stop-color="#151a22"/>
+    </linearGradient>
+    <radialGradient id="face" cx="0.5" cy="0.95" r="0.95">
+      <stop offset="0" stop-color="#fff3cf"/><stop offset="0.55" stop-color="#f9d58c"/><stop offset="1" stop-color="#dc9a45"/>
+    </radialGradient>
+    <clipPath id="c"><path d="M28 158 A100 100 0 0 1 228 158 Q228 170 216 170 H40 Q28 170 28 158 Z"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#bg)"/>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="47.5" fill="none" stroke="#3a4456" stroke-width="3"/>
+  <path d="M28 158 A100 100 0 0 1 228 158 Q228 170 216 170 H40 Q28 170 28 158 Z" transform="translate(0 -14)" fill="url(#face)"/>
+  <g transform="translate(0 -14)" clip-path="url(#c)" fill="none">
+    <path d="M56.8 113.5 A84 84 0 0 1 162.2 81.3" stroke="#3a2c1c" stroke-width="6"/>
+    <path d="M160.9 84.0 A81 81 0 0 1 196.7 115.1" stroke="#e0403a" stroke-width="13"/>
+    <path d="M65.6 101.8 L74.5 109.8 M83.5 86.8 L89.8 96.9 M104.8 77.3 L108.2 88.8 M128.0 74.0 L128.0 86.0 M151.2 77.3 L147.8 88.8" stroke="#3a2c1c" stroke-width="5"/>
+    <path d="M128 158 L146.7 70.0" stroke="#1b1f27" stroke-width="8" stroke-linecap="round"/>
+    <circle cx="128" cy="164" r="26" fill="#1b1f27"/>
+    <circle cx="128" cy="164" r="9" fill="#6aa8ff"/>
+  </g>
+  <g>
+    <rect x="44" y="201" width="7" height="10" rx="3.5" fill="#a78bfa"/>
+    <rect x="56" y="197" width="7" height="18" rx="3.5" fill="#a78bfa"/>
+    <rect x="68" y="191" width="7" height="30" rx="3.5" fill="#a78bfa"/>
+    <rect x="80" y="195" width="7" height="22" rx="3.5" fill="#a78bfa"/>
+    <rect x="92" y="187" width="7" height="38" rx="3.5" fill="#4c8dff"/>
+    <rect x="104" y="193" width="7" height="26" rx="3.5" fill="#4c8dff"/>
+    <rect x="116" y="199" width="7" height="14" rx="3.5" fill="#4c8dff"/>
+    <rect x="128" y="189" width="7" height="34" rx="3.5" fill="#4c8dff"/>
+    <rect x="140" y="186" width="7" height="40" rx="3.5" fill="#4c8dff"/>
+    <rect x="152" y="194" width="7" height="24" rx="3.5" fill="#4c8dff"/>
+    <rect x="164" y="188" width="7" height="36" rx="3.5" fill="#4c8dff"/>
+    <rect x="176" y="197" width="7" height="18" rx="3.5" fill="#35c08f"/>
+    <rect x="188" y="192" width="7" height="28" rx="3.5" fill="#35c08f"/>
+    <rect x="200" y="200" width="7" height="12" rx="3.5" fill="#35c08f"/>
+    <rect x="212" y="202" width="7" height="8" rx="3.5" fill="#35c08f"/>
+  </g>
+</svg>

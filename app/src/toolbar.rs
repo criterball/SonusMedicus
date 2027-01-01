@@ -26,6 +26,7 @@ pub const TOOLS: &[Tool] = &[
     t("new", Cmd::New, icons::NEW, "New", "Start with an empty sound", Tint::Text),
     t("save", Cmd::Save, icons::SAVE, "Save", "Save as MP3, WAV, FLAC and more", Tint::Accent),
     t("record", Cmd::Record, icons::RECORD, "Record", "Record from a microphone, a program or the whole computer", Tint::Red),
+    t("split", Cmd::Split, icons::CUT, "Split", "Cut a recording into songs, name them and save them all", Tint::Yellow),
     t("undo", Cmd::Undo, icons::UNDO, "Undo", "Take back the last step (Ctrl+Z)", Tint::Accent),
     t("redo", Cmd::Redo, icons::REDO, "Redo", "Do it again (Ctrl+Y)", Tint::Accent),
     t("cut", Cmd::Cut, icons::CUT, "Cut", "Take the chosen part out, to paste it somewhere else", Tint::Text),

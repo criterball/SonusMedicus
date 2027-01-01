@@ -6,6 +6,8 @@ use std::path::PathBuf;
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    /// The warning at the first start was accepted.
+    pub agreed: bool,
     pub theme: String,
     pub face: String,
     pub letters: f32,
@@ -19,16 +21,42 @@ pub struct Settings {
     /// Buttons of the full view in the order of the user; "|" is a gap. Empty: the usual ones.
     pub tools: Vec<String>,
     pub effects: Vec<String>,
+    pub save: crate::save::Options,
+    pub record: crate::live::Options,
+    pub split: crate::split::Way,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "cobalt".into(), face: "clean".into(), letters: 1.0, zoom: 1.0, full: false, lamp: "warm".into(), visual: "bars".into(), ai: false, windows: false, tools: vec![], effects: vec![] }
+        Settings { agreed: false, theme: "cobalt".into(), face: "clean".into(), letters: 1.0, zoom: 1.0, full: false, lamp: "warm".into(), visual: "bars".into(), ai: false, windows: false, tools: vec![], effects: vec![], save: Default::default(), record: Default::default(), split: Default::default() }
     }
 }
 
+/// Everything the program stores lies here.
+pub fn folder() -> Option<PathBuf> {
+    static HERE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HERE.get_or_init(find).clone()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("SonusMedicusData"))
+}
+/// Beside SonusMedicus.app, never inside it. An app among the Applications, or one in a place where nothing can be written,
+/// keeps its things in the user's Library.
+#[cfg(target_os = "macos")]
+fn find() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let beside = exe.ancestors().find(|a| a.extension().is_some_and(|x| x == "app")).unwrap_or(&exe).parent()?;
+    let d = beside.join("SonusMedicusData");
+    if beside != std::path::Path::new("/Applications") && std::fs::create_dir_all(&d).is_ok() {
+        return Some(d);
+    }
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/SonusMedicus"))
+}
+
 fn file() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("SonusMedicusData").join("settings.json"))
+    Some(folder()?.join("settings.json"))
 }
 
 impl Settings {

@@ -33,6 +33,7 @@ impl Canvas {
         let v = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
         self.px.fill(v);
     }
+    #[cfg(test)]
     pub fn get(&self, x: usize, y: usize) -> [u8; 3] {
         let v = self.px[y * self.w + x];
         [(v >> 16) as u8, (v >> 8) as u8, v as u8]

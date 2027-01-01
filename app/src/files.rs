@@ -1,8 +1,10 @@
 //! Opening and saving sound files, in the background, with progress.
 
+use crate::old;
 use crate::sound::Sound;
+use crate::tags::Tags;
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc};
@@ -12,7 +14,8 @@ use symphonia::core::formats::{probe::Hint, FormatOptions, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
-pub const READS: [&str; 16] = ["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "aiff", "aif", "mp4", "mp2", "caf", "mka", "mkv", "webm", "m4b"];
+pub const READS: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus", "aiff", "aif", "aifc", "mp4", "mp2", "mp1", "caf", "mka", "mkv", "webm", "m4b", "m4r", "mov",
+    "au", "snd", "voc", "8svx", "iff", "svx", "3gp", "3g2", "3gpp", "amr", "awb", "mod", "xm", "s3m", "it", "wma", "asf", "wmv", "avi"];
 
 #[derive(Default)]
 pub struct Progress {
@@ -22,11 +25,23 @@ pub struct Progress {
 }
 
 pub enum Done {
-    /// Files with their sounds, and what the user should know about them.
-    Opened(Vec<(PathBuf, Sound)>, Vec<String>),
+    /// Files with their sounds, what the user should know about them, and a file nobody knows.
+    Opened(Vec<(PathBuf, Sound)>, Vec<String>, Option<PathBuf>),
     Saved(PathBuf),
-    /// New sounds from a recording.
-    Recorded(Vec<(String, Sound)>),
+    /// The sound with this number was changed: what was done, the new sound, the changed stretch, a remark.
+    Changed(usize, &'static str, Sound, std::ops::Range<usize>, String),
+    /// A piece for listening before anything is changed, and a remark.
+    Trial(Sound, String),
+    /// A cover picture was chosen.
+    Cover(String, Vec<u8>),
+    /// New sounds from a recording, each with its safety copies.
+    Recorded(Vec<(crate::live::Made, Vec<Arc<crate::kept::Kept>>)>),
+    /// New sounds, made from an old one: their names, and what to say.
+    Parts(Vec<(String, Sound)>, String),
+    /// A folder was chosen.
+    Folder(PathBuf),
+    /// All pieces were saved there: how many.
+    Pieces(usize, PathBuf),
     /// The file window was closed without a choice.
     Nothing,
 }
@@ -97,17 +112,77 @@ impl MediaSource for Counted {
     }
 }
 
-fn plain(e: std::io::Error) -> String {
+pub fn plain(e: std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => "The file is not there any more.".into(),
-        std::io::ErrorKind::PermissionDenied => "Windows or another program does not allow this. Is the file open somewhere else, or the folder protected?".into(),
+        std::io::ErrorKind::PermissionDenied => "The system or another program does not allow this. Is the file open somewhere else, or the folder protected?".into(),
         std::io::ErrorKind::StorageFull => "The disk is full.".into(),
         _ => format!("The disk reported a problem: {e}"),
     }
 }
 
-pub fn open(path: &Path, p: &Progress) -> Result<(Sound, Option<String>), String> {
-    const UNKNOWN: &str = "This does not look like a sound file that can be opened here.";
+const UNKNOWN: &str = "This does not look like a sound file.";
+
+/// Opens any file with sound in it: the usual kinds, then old ones, then what the system itself can read.
+pub fn open(path: &Path, p: &Progress) -> old::Opened {
+    let mut file = File::open(path).map_err(plain)?;
+    let mut head = vec![];
+    (&mut file).take(2048).read_to_end(&mut head).map_err(plain)?;
+    if head.is_empty() {
+        return Err("This file is empty.".into());
+    }
+    let len = file.metadata().map_err(plain)?.len();
+    let all = |file: &mut File| -> Result<Vec<u8>, String> {
+        let mut b = vec![];
+        file.seek(SeekFrom::Start(0)).and_then(|_| file.read_to_end(&mut b)).map_err(plain)?;
+        Ok(b)
+    };
+    let end = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if len < 2 << 30 && let Some(read) = old::reader(&head, &end) {
+        return read(&all(&mut file)?, p);
+    }
+    let e = match usual(path, p, head.starts_with(b"OggS")) {
+        Err(e) if !e.is_empty() => e,
+        r => return r,
+    };
+    if len < 2 << 30 && head.get(4..8) == Some(b"ftyp") && let Some(s) = old::speech_in_3gp(&all(&mut file)?) {
+        return old::amr(&s, p);
+    }
+    match crate::system::open(path, p) {
+        Ok(s) => Ok((s, None)),
+        Err(x) if x.is_empty() => Err(x),
+        Err(_) => Err(e),
+    }
+}
+
+/// OPUS sound, whatever file it is in.
+struct Opus { d: opus_pure::OpusDecoder, n: usize, skip: usize, block: Vec<f32> }
+
+impl Opus {
+    /// The head has version 0 and big numbers first in an MP4 file, version 1 and small ones first elsewhere.
+    fn new(params: &symphonia::core::codecs::audio::AudioCodecParameters) -> Option<Opus> {
+        let n = params.channels.as_ref().map_or(2, |c| c.count());
+        let head = params.extra_data.as_ref().filter(|h| h.starts_with(b"OpusHead") && h.len() >= 19);
+        // More than two channels are bound together in another way; the system may know it.
+        if n > 2 || head.is_some_and(|h| h[18] != 0) {
+            return None;
+        }
+        Some(Opus { d: opus_pure::OpusDecoder::new(48000, n).ok()?, n, skip: head.map_or(0, |h| if h[8] == 0 { u16::from_be_bytes([h[10], h[11]]) } else { u16::from_le_bytes([h[10], h[11]]) } as usize), block: vec![0.0; opus_pure::MAX_PACKET_SAMPLES * n] })
+    }
+    fn decode(&mut self, data: &[u8], ch: &mut Vec<Vec<f32>>) -> bool {
+        let Ok(got) = self.d.decode(data, opus_pure::MAX_PACKET_SAMPLES, &mut self.block) else { return false };
+        ch.resize(self.n, vec![]);
+        // The first moments are only there to warm up.
+        let off = self.skip.min(got);
+        self.skip -= off;
+        for f in self.block[off * self.n..got * self.n].chunks_exact(self.n) {
+            ch.iter_mut().zip(f).for_each(|(c, v)| c.push(*v));
+        }
+        true
+    }
+}
+
+fn usual(path: &Path, p: &Progress, ogg: bool) -> old::Opened {
     let file = File::open(path).map_err(plain)?;
     let len = file.metadata().map_err(plain)?.len();
     let read = Arc::new(AtomicU32::new(0));
@@ -120,9 +195,17 @@ pub fn open(path: &Path, p: &Progress) -> Result<(Sound, Option<String>), String
     let track = format.default_track(TrackType::Audio).ok_or("There is no sound in this file.")?;
     let id = track.id;
     let params = track.codec_params.as_ref().and_then(|c| c.audio()).ok_or(UNKNOWN)?;
-    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).map_err(|_| "This kind of sound is not known here yet.")?;
+    let mut opus = if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS { Opus::new(params) } else { None };
+    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).ok();
+    if opus.is_none() && decoder.is_none() {
+        return Err("This kind of sound is not known here yet.".into());
+    }
+    // An Ogg file counts the warm-up as well; other files say nothing exact.
+    let frames = track.num_frames.filter(|_| ogg).map(|n| (n as usize).saturating_sub(opus.as_ref().map_or(0, |o| o.skip)));
     let (mut ch, mut rate, mut damaged, mut early) = (Vec::<Vec<f32>>::new(), 0u32, 0usize, false);
     let mut piece: Vec<Vec<f32>> = vec![];
+    let (mut tags, mut marks) = (Tags::default(), vec![]);
+    tags.collect(format.metadata());
     loop {
         if p.cancel.load(Relaxed) {
             return Err(String::new());
@@ -137,7 +220,12 @@ pub fn open(path: &Path, p: &Progress) -> Result<(Sound, Option<String>), String
         if packet.track_id != id {
             continue;
         }
-        match decoder.decode(&packet) {
+        if let Some(o) = &mut opus {
+            rate = 48000;
+            damaged += !o.decode(&packet.data, &mut ch) as usize;
+            continue;
+        }
+        match decoder.as_mut().unwrap().decode(&packet) {
             Ok(b) => {
                 if b.frames() == 0 {
                     continue;
@@ -158,17 +246,39 @@ pub fn open(path: &Path, p: &Progress) -> Result<(Sound, Option<String>), String
             Err(_) => { early = true; break }
         }
     }
+    if let (Some(n), true) = (frames, opus.is_some()) {
+        // What was only added to fill the last packet.
+        ch.iter_mut().for_each(|c| c.truncate(n.max(1)));
+    }
     if rate == 0 || ch.is_empty() {
         return Err("No sound could be read from this file. It may be damaged.".into());
     }
+    if opus.is_none() && let Some((from, len)) = File::open(path).ok().and_then(|mut f| old::real_part(&mut f)) {
+        let from = ((from * rate as f64).round() as usize).min(ch[0].len() - 1);
+        for c in &mut ch {
+            c.drain(..from);
+            c.truncate(((len * rate as f64) as usize).max(1));
+        }
+    }
     let note = if early { Some("Only the first part of this file could be read; the rest is damaged or of another kind.".to_string()) }
         else if damaged > 0 { Some(format!("{damaged} damaged pieces were left out.")) } else { None };
-    Ok((Sound::new(rate, ch), note))
+    // Some files keep it at the end. A damaged list is no reason not to open the sound.
+    tags.collect(format.metadata());
+    if let Some(g) = format.chapters() {
+        crate::tags::chapters(g, &mut marks);
+    }
+    let _ = File::open(path).and_then(|mut f| { let _ = tags.collect_chunks(&mut f, &mut marks); crate::tags::more_marks(&mut f, &mut marks) });
+    let len = ch[0].len();
+    let mut marks: Vec<usize> = marks.iter().map(|t| (t * rate as f64).round() as usize).filter(|m| *m < len).collect();
+    marks.sort_unstable();
+    // Some were found twice.
+    marks.dedup_by(|a, b| a.abs_diff(*b) <= rate as usize / 1000);
+    Ok((Sound { tags: Arc::new(tags), marks: Arc::new(marks), ..Sound::new(rate, ch) }, note))
 }
 
 /// Opens several files, one after the other. One that cannot be opened does not stop the rest.
 pub fn open_all(files: Vec<PathBuf>, p: &Progress) -> Result<Done, String> {
-    let (mut good, mut notes) = (vec![], vec![]);
+    let (mut good, mut notes, mut strange) = (vec![], vec![], None);
     for f in files {
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match open(&f, p) {
@@ -177,149 +287,28 @@ pub fn open_all(files: Vec<PathBuf>, p: &Progress) -> Result<Done, String> {
                 notes.extend(note.map(|n| format!("{name}: {n}")));
             }
             Err(e) if e.is_empty() => return Err(e),
-            Err(e) => notes.push(format!("{name}: {e}")),
-        }
-    }
-    Ok(Done::Opened(good, notes))
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Format { Mp3, Wav, Flac, Aiff }
-
-fn whole(v: f32) -> i32 {
-    // The exact opposite of reading: a 16-bit or 24-bit file that was not changed comes out the same, bit for bit.
-    (v as f64 * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32
-}
-
-/// The rate as the 80-bit number AIFF wants.
-fn extended(rate: u32) -> [u8; 10] {
-    let shift = rate.leading_zeros();
-    let mut b = [0; 10];
-    b[..2].copy_from_slice(&((16383 + 31 - shift) as u16).to_be_bytes());
-    b[2..6].copy_from_slice(&(rate << shift).to_be_bytes());
-    b
-}
-
-fn write(s: &Sound, f: Format, w: &mut (impl Write + Seek), p: &Progress) -> Result<(), String> {
-    let (n, len) = (s.ch.len(), s.len());
-    let step = |at: usize| {
-        p.done.store((at as u64 * 1000 / len.max(1) as u64) as u32, Relaxed);
-        if p.cancel.load(Relaxed) { Err(String::new()) } else { Ok(()) }
-    };
-    match f {
-        Format::Wav | Format::Aiff => {
-            let size = (len * n * 3) as u64;
-            if size > u32::MAX as u64 - 100 {
-                return Err("This sound is too long for this kind of file (4 GB at most). FLAC can hold it.".into());
-            }
-            let size = size as u32;
-            let mut head = vec![];
-            if f == Format::Wav {
-                head.extend(b"RIFF");
-                head.extend((36 + size + size % 2).to_le_bytes());
-                head.extend(b"WAVEfmt ");
-                head.extend(16u32.to_le_bytes());
-                head.extend(1u16.to_le_bytes());
-                head.extend((n as u16).to_le_bytes());
-                head.extend(s.rate.to_le_bytes());
-                head.extend((s.rate * n as u32 * 3).to_le_bytes());
-                head.extend((n as u16 * 3).to_le_bytes());
-                head.extend(24u16.to_le_bytes());
-                head.extend(b"data");
-                head.extend(size.to_le_bytes());
-            } else {
-                head.extend(b"FORM");
-                head.extend((46 + size + size % 2).to_be_bytes());
-                head.extend(b"AIFFCOMM");
-                head.extend(18u32.to_be_bytes());
-                head.extend((n as u16).to_be_bytes());
-                head.extend((len as u32).to_be_bytes());
-                head.extend(24u16.to_be_bytes());
-                head.extend(extended(s.rate));
-                head.extend(b"SSND");
-                head.extend((size + 8).to_be_bytes());
-                head.extend([0; 8]);
-            }
-            w.write_all(&head).map_err(plain)?;
-            let mut b = vec![];
-            for from in (0..len).step_by(65536) {
-                step(from)?;
-                b.clear();
-                for i in from..(from + 65536).min(len) {
-                    for c in &s.ch {
-                        let v = whole(c.data[i]);
-                        if f == Format::Wav { b.extend(&v.to_le_bytes()[..3]) } else { b.extend(&v.to_be_bytes()[1..]) }
-                    }
+            Err(e) => {
+                if e == UNKNOWN {
+                    strange = Some(f);
                 }
-                w.write_all(&b).map_err(plain)?;
-            }
-            if size % 2 == 1 {
-                w.write_all(&[0]).map_err(plain)?;
+                notes.push(format!("{name}: {e}"));
             }
         }
-        Format::Flac => {
-            crate::flac::write(w, n, len, s.rate, |c, i| whole(s.ch[c].data[i]), step)?;
-        }
-        Format::Mp3 => {
-            use mp3lame_encoder::{Bitrate, Builder, DualPcm, FlushNoGap, MonoPcm, Quality};
-            if n > 2 {
-                return Err("MP3 can hold two channels at most. Choose WAV or FLAC.".into());
-            }
-            let e = |x: mp3lame_encoder::BuildError| format!("MP3 could not be set up: {x}");
-            let mut b = Builder::new().ok_or("MP3 could not be set up.")?;
-            b.set_num_channels(n as u8).map_err(e)?;
-            b.set_sample_rate(s.rate).map_err(e)?;
-            b.set_brate(if n == 1 { Bitrate::Kbps128 } else { Bitrate::Kbps256 }).map_err(e)?;
-            b.set_quality(Quality::NearBest).map_err(e)?;
-            let mut lame = b.build().map_err(e)?;
-            let mut out: Vec<u8> = vec![];
-            for from in (0..len).step_by(44100) {
-                step(from)?;
-                let r = from..(from + 44100).min(len);
-                out.clear();
-                out.reserve(mp3lame_encoder::max_required_buffer_size(r.len()));
-                let l: Vec<f32> = s.ch[0].data[r.clone()].iter().map(|v| v.clamp(-1.0, 1.0)).collect();
-                if n == 1 { lame.encode_to_vec(MonoPcm(&l[..]), &mut out) } else {
-                    let right: Vec<f32> = s.ch[1].data[r].iter().map(|v| v.clamp(-1.0, 1.0)).collect();
-                    lame.encode_to_vec(DualPcm { left: &l[..], right: &right[..] }, &mut out)
-                }.map_err(|e| format!("MP3 could not be made: {e}"))?;
-                w.write_all(&out).map_err(plain)?;
-            }
-            out.clear();
-            out.reserve(7200);
-            lame.flush_to_vec::<FlushNoGap>(&mut out).map_err(|e| format!("MP3 could not be made: {e}"))?;
-            w.write_all(&out).map_err(plain)?;
-        }
     }
-    Ok(())
-}
-
-/// Writes a new file beside the target first, so that a failure never harms a file that is already there.
-pub fn save(s: &Sound, f: Format, path: &Path, p: &Progress) -> Result<(), String> {
-    if s.len() == 0 {
-        return Err("There is nothing to save: the sound is empty.".into());
-    }
-    let mut name = path.file_name().ok_or("No file name.")?.to_os_string();
-    name.push(".part");
-    let part = path.with_file_name(name);
-    // Never touches a file of this name that is already there.
-    let mut w = BufWriter::new(File::options().write(true).create_new(true).open(&part).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => format!("A left-over file is in the way: {}. Move it away, or choose another name.", part.display()),
-        _ => plain(e),
-    })?);
-    let r = write(s, f, &mut w, p)
-        .and_then(|()| w.into_inner().map_err(|e| plain(e.into_error())))
-        .and_then(|file| file.sync_all().map_err(plain))
-        .and_then(|()| std::fs::rename(&part, path).map_err(plain));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    r
+    Ok(Done::Opened(good, notes, strange))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save::{Format, Options};
+
+    fn save(s: &Sound, format: Format, path: &Path, p: &Progress) -> Result<(), String> {
+        crate::save::save(s, &Options { format, ..Options::default() }, path, p)
+    }
+    fn whole(v: f32) -> i32 {
+        (v as f64 * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32
+    }
 
     fn folder(n: &str) -> PathBuf {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("sound-tests").join(n);
@@ -371,6 +360,81 @@ mod tests {
             assert_eq!((r.ch.len(), r.len()), (s.ch.len(), s.len()), "{n}");
             for (a, b) in s.ch.iter().zip(&r.ch) {
                 assert!(a.data.iter().zip(b.data.iter()).all(|(a, b)| whole(*a) == whole(*b)), "{n}");
+            }
+        }
+    }
+    #[test]
+    fn fewer_bits() {
+        let d = folder("bits");
+        let demo = crate::sound::demo(1.0);
+        // A sound of 16 bits stays exactly the same, however it is written.
+        let plain = Sound::new(44100, demo.ch.iter().map(|c| c.data.iter().map(|v| (v * 32768.0).round() / 32768.0).collect()).collect());
+        for (s, exact) in [(&demo, false), (&plain, true)] {
+            for o in [Options { format: Format::Wav, wav_bits: 16, ..Options::default() }, Options { format: Format::Wav, wav_bits: 32, ..Options::default() }, Options { format: Format::Wav, wav_bits: 8, ..Options::default() },
+                Options { format: Format::Flac, flac_bits: 16, ..Options::default() }, Options { format: Format::Flac, flac_bits: 16, flac_effort: 0, ..Options::default() }, Options { format: Format::Aiff, aiff_bits: 16, ..Options::default() }] {
+                let p = d.join(format!("{exact}-{:?}-{}-{}.{}", o.format, o.wav_bits, o.flac_effort, if o.format == Format::Wav { "wav" } else if o.format == Format::Flac { "flac" } else { "aiff" }));
+                crate::save::save(s, &o, &p, &Progress::default()).unwrap();
+                let (r, note) = open(&p, &Progress::default()).unwrap();
+                assert_eq!((r.len(), note), (s.len(), None));
+                let worst = s.ch[1].data.iter().zip(r.ch[1].data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                let limit = if o.format == Format::Wav && o.wav_bits == 8 { 2.0 / 128.0 } else if exact || o.format == Format::Wav && o.wav_bits == 32 { 0.0 } else { 1.6 / 32768.0 };
+                assert!(worst <= limit, "{}: {worst}", p.display());
+            }
+        }
+    }
+    #[test]
+    fn small_files_sound_the_same() {
+        let len = 44100 * 2;
+        let s = Sound::new(44100, vec![(0..len).map(|i| (i as f32 * 0.05).sin() * 0.5).collect(), (0..len).map(|i| (i as f32 * 0.02).sin() * 0.3).collect()]);
+        let d = folder("small");
+        let base = Options::default();
+        let mut list = vec![("cbr.mp3", Options { mp3_rate: 192, mp3_joint: false, ..base.clone() }), ("vbr.mp3", Options { mp3_variable: true, ..base.clone() }), ("low.mp3", Options { rate: 22050, channels: 1, mp3_rate: 320, ..base.clone() }),
+            ("a.ogg", Options { format: Format::Ogg, ..base.clone() }), ("mono.ogg", Options { format: Format::Ogg, channels: 1, ogg_quality: 3.0, ..base.clone() }),
+            ("a.opus", Options { format: Format::Opus, ..base.clone() }), ("even.opus", Options { format: Format::Opus, opus_way: 2, opus_rate: 96, ..base.clone() }), ("speech.opus", Options { format: Format::Opus, opus_for: 1, channels: 1, opus_rate: 48, ..base.clone() })];
+        if cfg!(any(windows, target_os = "macos")) {
+            list.push(("a.m4a", Options { format: Format::M4a, ..base.clone() }));
+            list.push(("mono.m4a", Options { format: Format::M4a, channels: 1, m4a_rate: 96, ..base }));
+        }
+        for (name, o) in list {
+            let p = d.join(name);
+            crate::save::save(&s, &o, &p, &Progress::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (r, note) = open(&p, &Progress::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((r.rate, r.ch.len(), note), (o.final_rate(44100), o.final_channels(2), None), "{name}");
+            let slack = if name.ends_with("m4a") { 0.06 } else { 0.0005 };
+            assert!((r.seconds(r.len()) - 2.0).abs() < slack, "{name}: {}", r.seconds(r.len()));
+            let want = s.in_channels(r.ch.len()).at_rate(r.rate);
+            for c in 0..r.ch.len() {
+                let (best, late) = (0..3000).map(|k| (differ(&want.ch[c].data, &r.ch[c].data, k), k)).fold((1.0, 0), |a, b| if b.0 < a.0 { b } else { a });
+                eprintln!("{name}: {late} samples late");
+                assert!(best < 0.05, "{name}, channel {c}: {best}");
+            }
+            let size = std::fs::metadata(&p).unwrap().len() as f64;
+            eprintln!("{name}: {size} bytes, expected {}, length {:.3}", o.size(&s), r.seconds(r.len()));
+        }
+    }
+    /// Every kind of file keeps the title and the rest, also with letters from all over the world.
+    #[test]
+    fn title_and_artist_stay() {
+        let d = folder("tags");
+        let t = |s: &str| s.to_string();
+        // The smallest PNG there is.
+        let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\0\x05\0\x01\xff\x89\x99=\x1d\0\0\0\0IEND\xaeB`\x82"[..]].concat();
+        let full = Tags { title: t("Grüße aus Łódź"), artist: t("東京 Band"), album: t("Odd"), album_artist: t("Various"), composer: t("J. S. Bach"), year: t("1987"), track: t("7"), genre: t("Folk"), comment: t("Two\nlines"), cover: Some((t("image/png"), png)) };
+        let few = Tags { title: t("Only this"), ..Tags::default() };
+        for (n, tags) in [("full", &full), ("few", &few), ("none", &Tags::default())] {
+            let marks = if n == "few" { vec![] } else { vec![0, 4410, 22050, 40000] };
+            let s = Sound { tags: Arc::new(tags.clone()), marks: Arc::new(marks.clone()), ..crate::sound::demo(1.0) };
+            for (f, e) in [(Format::Mp3, "mp3"), (Format::Wav, "wav"), (Format::Aiff, "aiff"), (Format::Flac, "flac"), (Format::Ogg, "ogg"), (Format::Opus, "opus"), (Format::M4a, "m4a")] {
+                if f == Format::M4a && !cfg!(any(windows, target_os = "macos")) { continue }
+                let p = d.join(format!("{n}.{e}"));
+                save(&s, f, &p, &Progress::default()).unwrap();
+                let (r, note) = open(&p, &Progress::default()).unwrap();
+                assert_eq!(note, None, "{n}.{e}");
+                assert!((r.seconds(r.len()) - 1.0).abs() < 0.06, "{n}.{e}");
+                assert_eq!(*r.tags, *tags, "{n}.{e}");
+                // Not one more, not one less, right to a thousandth of a second.
+                assert_eq!(r.marks.len(), marks.len(), "{n}.{e}");
+                assert!(r.marks.iter().zip(&marks).all(|(a, b)| (*a as f64 / r.rate as f64 - *b as f64 / 44100.0).abs() < 0.0011), "{n}.{e}");
             }
         }
     }

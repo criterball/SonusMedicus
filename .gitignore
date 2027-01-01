@@ -6,3 +6,5 @@
 SonusMedicusData/
 __pycache__/
 /docs/NAME-IDEAS.txt
+/docs/STATUS.md
+/scripts/mactest.sh

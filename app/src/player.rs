@@ -54,10 +54,6 @@ impl Reader {
         let pos = s.at.load(Relaxed) as f64;
         Reader { sound, s, pos, step, gain: [0.0; 2], table }
     }
-    /// Full loudness from the first sample on.
-    pub fn full(&mut self) {
-        self.gain = [1.0; 2];
-    }
     pub fn next(&mut self) -> [f32; 2] {
         let s = &self.s;
         if s.over.load(Relaxed) {

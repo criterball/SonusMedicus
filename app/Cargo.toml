@@ -1,8 +1,8 @@
 [package]
 name = "sonusmedicus"
-version = "0.1.0"
+version = "0.7.2"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 publish = false
 license = "GPL-3.0-or-later"
 description = "A sound editor that is easy for beginners and complete for experts"
@@ -25,17 +25,39 @@ cpal = "0.18"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 md-5 = "0.10"
 mp3lame-encoder = "0.3"
+# OGG and OPUS files, speech of old phones (AMR), tracker music (MOD, XM, S3M, IT).
+vorbis-enc = "0.1"
+opus-pure = "0.2"
+amr-nb = "0.2"
+amr-wb = "0.4"
+xmrs = "0.15"
+xmrsplayer = "0.15"
+# The optional AI tools: runs their models on the processor, all in Rust. Downloads use the system's own certificates.
+rten = { version = "0.28", default-features = false, features = ["onnx_format", "all-ops"] }
+rten-tensor = "0.28"
+rustfft = "6"
+sha2 = "0.10"
+flate2 = "1"
+ureq = { version = "3", default-features = false, features = ["platform-verifier"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 # Direct3D 12 (graphics card, else software), OpenGL as last resort.
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "wgpu", "accesskit"] }
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
 # Finding and recording the sound of single programs (the version cpal uses).
 windows-core = "0.62"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSArray", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wayland"] }
 
 [profile.release]
@@ -46,3 +68,5 @@ opt-level = 2
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
+[profile.test]
+opt-level = 3

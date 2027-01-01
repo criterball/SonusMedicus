@@ -269,6 +269,15 @@ pub fn show(ui: &mut Ui, s: &Sound, look: &mut Look, playing: bool, w: &WaveColo
             handle(&cut, x, wave.center().y, left, w);
         }
     }
+    for (i, m) in s.marks.iter().enumerate() {
+        let x = x_of(*m as f64);
+        if wave.x_range().contains(x) {
+            cut.line_segment([pos2(x, wave.top()), pos2(x, wave.bottom())], Stroke::new(1.0_f32, w.handle.gamma_multiply(0.8)));
+            let flag = Rect::from_min_size(pos2(x, wave.bottom() - 15.0), vec2(8.0 + 6.0 * (i + 1).to_string().len() as f32, 14.0));
+            cut.rect_filled(flag, 2.0, w.handle);
+            cut.text(flag.center(), Align2::CENTER_CENTER, format!("{}", i + 1), mono(10.0), Color32::WHITE);
+        }
+    }
     let x = x_of(look.cursor as f64);
     cut.line_segment([pos2(x, wave.top()), pos2(x, wave.bottom())], Stroke::new(1.5_f32, if playing { w.play } else { Color32::from_rgb(255, 214, 0) }));
     if playing {
@@ -305,6 +314,83 @@ pub fn show(ui: &mut Ui, s: &Sound, look: &mut Look, playing: bool, w: &WaveColo
         look.show((at.x - over.left()) as f64 / over.width() as f64 * len as f64 - width / 2.0, width, len);
     }
     play_here
+}
+
+/// The whole sound with coloured pieces, for cutting it apart. Edges can be dragged, a click puts the line. Returns the piece that was clicked.
+#[allow(clippy::too_many_arguments)]
+pub fn pieces(ui: &mut Ui, all: Rect, s: &Sound, look: &mut Look, list: &mut [(Range<usize>, bool)], chosen: usize, drag: &mut Option<(usize, bool)>, play: Option<usize>, w: &WaveColors) -> Option<usize> {
+    let q = ui.painter_at(all);
+    q.rect_filled(all, 4.0, w.bg);
+    let len = s.len();
+    if len == 0 {
+        return None;
+    }
+    let wave = Rect::from_min_max(all.min, pos2(all.right(), all.bottom() - 22.0));
+    let (from, wide) = (look.from, look.to - look.from);
+    let x = |i: usize| wave.left() + ((i as f64 - from) / wide) as f32 * wave.width();
+    let sample = |p: f32| (from + ((p - wave.left()) / wave.width()).clamp(0.0, 1.0) as f64 * wide).clamp(0.0, len as f64) as usize;
+    let r = ui.interact(wave, ui.id().with("cut picture"), Sense::click_and_drag());
+    // The nearest edge; where two pieces touch, the side the mouse is on decides.
+    let near = |p: f32, list: &[(Range<usize>, bool)]| list.iter().enumerate().flat_map(|(i, l)| [(i, true, x(l.0.start)), (i, false, x(l.0.end))]).map(|(i, start, e)| (i, start, (e - p).abs() + if (p >= e) == start { 0.0 } else { 0.5 })).filter(|e| e.2 < 7.0).min_by(|a, b| a.2.total_cmp(&b.2)).map(|e| (e.0, e.1));
+    if r.hover_pos().is_some_and(|h| near(h.x, list).is_some()) || drag.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if r.drag_started() && let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+        *drag = near(o.x, list);
+    }
+    let mut hit = None;
+    if r.dragged() && let Some(at) = r.interact_pointer_pos() {
+        let here = sample(at.x);
+        if let Some((i, start)) = *drag {
+            // It does not run into its neighbour, and a tenth of a second always stays.
+            let least = s.rate as usize / 10;
+            let (low, high) = (if i > 0 { list[i - 1].0.end } else { 0 }, list.get(i + 1).map_or(len, |n| n.0.start));
+            let l = &mut list[i].0;
+            if start { l.start = here.min(l.end.saturating_sub(least)).max(low) } else { l.end = here.max(l.start + least).min(high) }
+            look.cursor = if start { l.start } else { l.end };
+            hit = Some(i);
+        } else {
+            look.cursor = here;
+        }
+    }
+    if r.drag_stopped() {
+        *drag = None;
+    }
+    if r.clicked() && let Some(at) = r.interact_pointer_pos() {
+        look.cursor = sample(at.x);
+        hit = list.iter().position(|l| l.0.contains(&look.cursor));
+    }
+    let cut = q.with_clip_rect(wave);
+    let tint = |i: usize| if i % 2 == 0 { Color32::from_rgb(40, 120, 255) } else { Color32::from_rgb(20, 190, 110) };
+    for (i, (l, keep)) in list.iter().enumerate() {
+        let b = Rect::from_x_y_ranges(x(l.start)..=x(l.end), wave.y_range());
+        cut.rect_filled(b, 0.0, tint(i).gamma_multiply(if !keep { 0.08 } else if i == chosen { 0.5 } else { 0.28 }));
+    }
+    let n = s.ch.len().min(2);
+    for c in 0..n {
+        let h = wave.height() / n as f32;
+        let (f, d) = colors(c, n, w);
+        channel(&cut, Rect::from_min_size(wave.min + vec2(0.0, h * c as f32), vec2(wave.width(), h)), s, c, &Look { select: 0..0, ..look.clone() }, f, d);
+    }
+    ruler(&q, Rect::from_min_max(wave.left_bottom(), all.max), s, look, w, None);
+    for (i, (l, keep)) in list.iter().enumerate() {
+        for e in [l.start, l.end] {
+            cut.line_segment([pos2(x(e), wave.top()), pos2(x(e), wave.bottom())], Stroke::new(if i == chosen { 2.5_f32 } else { 1.5 }, tint(i)));
+        }
+        let left = x(l.start).max(wave.left());
+        if x(l.end) - left > 16.0 {
+            let t = format!("{}", i + 1);
+            let flag = Rect::from_min_size(pos2(left + 2.0, wave.top() + 2.0), vec2(8.0 + 7.0 * t.len() as f32, 15.0));
+            cut.rect_filled(flag, 3.0, if *keep { tint(i) } else { Color32::GRAY });
+            cut.text(flag.center(), Align2::CENTER_CENTER, t, mono(11.0), Color32::WHITE);
+        }
+    }
+    for (at, c) in [(Some(look.cursor), Color32::from_rgb(255, 214, 0)), (play, w.play)] {
+        if let Some(at) = at {
+            cut.line_segment([pos2(x(at), wave.top()), pos2(x(at), wave.bottom())], Stroke::new(2.0_f32, c));
+        }
+    }
+    hit
 }
 
 /// Green to red bar, two channels, with a mark at the last highest point.

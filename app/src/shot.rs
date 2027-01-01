@@ -40,68 +40,41 @@ pub fn take(start: StartOptions, file: &str, size: [f32; 2], scale: f32, events:
     image::RgbImage::from_raw(c.w as u32, c.h as u32, px).ok_or("picture size")?.save(file).map_err(|e| e.to_string())
 }
 
-/// The icon: a needle meter with a sound below. `icon_256.png` and `app.ico` with every size Windows asks for.
-pub fn icon(folder: &str) -> Result<(), String> {
-    use eframe::egui::{pos2, Color32, Shape, Stroke};
-    const N: f32 = 1024.0;
-    let ctx = egui::Context::default();
-    let mut tex = Textures::default();
-    let mut c = Canvas::new(N as usize, N as usize);
-    let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(N))), ..Default::default() };
-    let out = ctx.run(raw, |ctx| {
-        let g = ctx.layer_painter(egui::LayerId::background());
-        let all = Rect::from_min_size(Pos2::ZERO, Vec2::splat(N));
-        g.rect_filled(all, 0.0, Color32::from_rgb(16, 20, 30));
-        let face = Rect::from_min_max(pos2(70.0, 70.0), pos2(954.0, 640.0));
-        g.rect_filled(face, 90.0, Color32::from_rgb(246, 226, 178));
-        let g = g.with_clip_rect(face);
-        let mid = pos2(512.0, 760.0);
-        let at = |turn: f32, r: f32| mid + Vec2::angled((turn - 90.0).to_radians()) * r;
-        let arc = |a: f32, b: f32, w: f32, c: Color32| Shape::line((0..=60).map(|i| at(a + (b - a) * i as f32 / 60.0, 520.0)).collect(), Stroke::new(w, c));
-        g.add(arc(-46.0, 16.0, 40.0, Color32::from_rgb(38, 32, 28)));
-        g.add(arc(16.0, 46.0, 78.0, Color32::from_rgb(214, 28, 28)));
-        g.line_segment([mid, at(7.0, 600.0)], Stroke::new(44.0_f32, Color32::from_rgb(20, 16, 14)));
-        let g = ctx.layer_painter(egui::LayerId::background());
-        for (i, h) in [70.0, 120.0, 210.0, 130.0, 240.0, 170.0, 230.0, 110.0, 60.0].into_iter().enumerate() {
-            g.rect_filled(Rect::from_center_size(pos2(120.0 + 98.0 * i as f32, 810.0), Vec2::new(50.0, h)), 25.0, Color32::from_rgb(86, 170, 255));
-        }
-    });
-    tex.set(&out.textures_delta);
-    paint(&mut c, &tex, &ctx.tessellate(out.shapes, 1.0), 1.0);
-    // Round corners, see-through outside.
-    let img = image::RgbaImage::from_fn(N as u32, N as u32, |x, y| {
-        let [r, g, b] = c.get(x as usize, y as usize);
-        let d = |v: u32| ((v as f32 + 0.5 - N / 2.0).abs() - (N / 2.0 - 190.0)).max(0.0);
-        image::Rgba([r, g, b, ((190.5 - d(x).hypot(d(y))).clamp(0.0, 1.0) * 255.0) as u8])
-    });
-    let mut pngs = vec![];
-    for s in [16u32, 20, 24, 32, 40, 48, 64, 256] {
-        let small = image::imageops::resize(&img, s, s, image::imageops::FilterType::Triangle);
-        let mut b = std::io::Cursor::new(vec![]);
-        small.write_to(&mut b, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        pngs.push((s, b.into_inner()));
-    }
-    let mut ico = vec![0, 0, 1, 0, pngs.len() as u8, 0];
-    let mut from = 6 + 16 * pngs.len();
-    for (s, b) in &pngs {
-        ico.extend([*s as u8, *s as u8, 0, 0, 1, 0, 32, 0]);
-        ico.extend((b.len() as u32).to_le_bytes());
-        ico.extend((from as u32).to_le_bytes());
-        from += b.len();
-    }
-    pngs.iter().for_each(|p| ico.extend(&p.1));
-    std::fs::write(format!("{folder}/icon_256.png"), &pngs.last().unwrap().1).and_then(|_| std::fs::write(format!("{folder}/app.ico"), ico)).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the mouse, as a user does it: move the edge of a piece, cut one in two, join them again.
+    #[test]
+    fn splitting_by_mouse() {
+        let b = |x: f32, y: f32, pressed| vec![egui::Event::PointerMoved(Pos2::new(x, y)), egui::Event::PointerButton { pos: Pos2::new(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+        let to = |x: f32, y: f32| vec![egui::Event::PointerMoved(Pos2::new(x, y))];
+        let run = |ev| {
+            let o = StartOptions { demo: true, full: Some(false), letters: Some(1.0), dialog: "split".into(), test: true, ..Default::default() };
+            let (_, a) = draw(o, [1280.0, 900.0], 1.0, ev);
+            let crate::app::Dialog::Split(s) = a.dialog else { panic!("the window is gone") };
+            s.list.iter().map(|p| (p.at.start as f32 / s.sound.rate as f32, p.at.end as f32 / s.sound.rate as f32)).collect::<Vec<_>>()
+        };
+        let old = run(vec![]);
+        // A second is about 15.6 points wide: 62 points to the left, 4 seconds; but it stops at its neighbour.
+        let drag = run(vec![to(455.0, 220.0), b(455.0, 220.0, true), to(440.0, 220.0), to(430.0, 220.0), b(430.0, 220.0, false), vec![]]);
+        assert!((old[1].0 - drag[1].0 - 1.6).abs() < 0.15 && old[1].1 == drag[1].1, "{old:?} {drag:?}");
+        let far = run(vec![to(455.0, 220.0), b(455.0, 220.0, true), to(440.0, 220.0), to(300.0, 220.0), b(300.0, 220.0, false), vec![]]);
+        assert_eq!(far[1].0, old[0].1);
+        // Click into the first piece, then the button for cutting; afterwards the same place is no longer inside a piece.
+        let cut = [click([256.0, 220.0]), click([785.0, 150.0])].concat();
+        let two = run(cut.clone());
+        assert_eq!(two.len(), 4);
+        assert!((two[0].1 - 10.0).abs() < 0.2 && two[0].1 == two[1].0);
+        // A click beside the window does not throw the work away.
+        assert_eq!(run([cut, click([20.0, 500.0])].concat()).len(), 4);
+    }
 
     /// Every window and page, simple and full, small and big letters, down to the smallest window: it must draw.
     #[test]
     fn every_page_draws() {
         std::thread::scope(|s| {
-            for dialog in ["", "settings", "save", "about", "effect:Equalizer", "effect:Hiss", "effect:SplitParts", "record", "toolbar"] {
+            for dialog in ["", "welcome", "settings", "save", "about", "effect:Equalizer", "effect:Hiss", "effect:SplitParts", "record", "recording", "toolbar", "raw", "tags", "rescue", "record-options", "split"] {
                 s.spawn(move || {
                     for (full, letters, size) in [(false, 1.0, [1280.0, 800.0]), (true, 1.4, [860.0, 600.0])] {
                         for start in [true, false] {

@@ -1,16 +1,26 @@
 //! A sound editor: easy for beginners, complete for experts.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ai;
 mod app;
 mod dialogs;
 mod effects;
 mod files;
 mod flac;
+mod fx;
 mod icons;
+mod kept;
+mod live;
+mod split;
 mod meter;
 mod picture;
 mod player;
+mod old;
 mod record;
+mod rising;
+mod save;
+mod system;
+mod tags;
 mod settings;
 mod shot;
 mod softraster;
@@ -58,9 +68,72 @@ fn main() {
         }
         return;
     }
-    // Draws the program's icon anew, into this folder.
-    if args.len() == 2 && args[0] == "--draw-icon" {
-        shot::icon(&args[1]).unwrap();
+    // Turns one file into another kind, by its ending, with the usual options.
+    if args.len() == 3 && args[0] == "--convert" {
+        let r = files::open(args[1].as_ref(), &files::Progress::default()).and_then(|(s, _)| {
+            let end = args[2].rsplit('.').next().unwrap_or("").to_lowercase();
+            let format = dialogs::FORMATS.iter().find(|f| f.1 == end).ok_or("Unknown kind of file.")?.0;
+            save::save(&s, &save::Options { format, ..Default::default() }, args[2].as_ref(), &files::Progress::default())
+        });
+        if let Err(e) = r {
+            println!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // What a recording with this ready-made choice would become: --preset Voice IN OUT.wav
+    if args.len() == 4 && args[0] == "--preset" {
+        let r = files::open(args[2].as_ref(), &files::Progress::default()).and_then(|(sound, _)| {
+            let o = live::Options::default().preset(&args[1]);
+            let made = live::finish(vec![live::Track { name: String::new(), sound, gain: 0.0, mic: true, room: None }], &o, false, &[]).ok_or("Empty.")?;
+            for (i, m) in made.iter().enumerate() {
+                let to = if i == 0 { args[3].clone() } else { format!("{}-{}.wav", args[3], i + 1) };
+                save::save(m.done.as_ref().unwrap_or(&m.raw), &save::Options { format: dialogs::FORMATS.iter().find(|f| f.1 == "wav").unwrap().0, ..Default::default() }, to.as_ref(), &files::Progress::default())?;
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            println!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // Gets the files of an AI tool, as its button does: --get-model voice|parts
+    if args.len() == 2 && args[0] == "--get-model" {
+        match (if args[1] == "voice" { &ai::VOICE } else { &ai::PARTS }).download(&files::Progress::default()) {
+            Ok(()) => println!("OK"),
+            Err(e) => { println!("{e}"); std::process::exit(1) }
+        }
+        return;
+    }
+    // Singer and music apart (needs the model): --parts IN OUT-FOLDER [all]
+    if args.len() >= 3 && args[0] == "--parts" {
+        let p = files::Progress::default();
+        let wav = save::Options { format: save::Format::Wav, ..Default::default() };
+        let r = files::open(args[1].as_ref(), &p).and_then(|(s, _)| ai::split(&s, if args.len() > 3 { ai::Split::All } else { ai::Split::SingerAndMusic }, &p))
+            .and_then(|l| l.iter().try_for_each(|(n, s)| save::save(s, &wav, &std::path::Path::new(&args[2]).join(format!("{n}.wav")), &p)));
+        if let Err(e) = r {
+            println!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // One effect with its usual knobs (or the numbers that follow) on a file: --effect Hiss IN OUT.wav 14 6 3
+    if args.len() >= 4 && args[0] == "--effect" {
+        let p = files::Progress::default();
+        let r = effects::ALL.iter().find(|e| format!("{:?}", e.kind) == args[1]).ok_or("Unknown effect.".to_string()).and_then(|e| {
+            let mut v: Vec<f32> = e.knobs.iter().map(|k| k.start).collect();
+            v.iter_mut().zip(&args[4..]).zip(e.knobs).for_each(|((v, a), k)| *v = a.parse().unwrap_or(*v).clamp(k.from, k.to));
+            let (s, _) = files::open(args[2].as_ref(), &p)?;
+            let t = std::time::Instant::now();
+            let (s, _, note) = fx::apply(&s, 0..s.len(), e.kind, &v, &p)?;
+            println!("{}: {:.1} s of work. {note}", e.name, t.elapsed().as_secs_f32());
+            save::save(&s, &save::Options { format: save::Format::Wav, ..Default::default() }, args[3].as_ref(), &p)
+        });
+        if let Err(e) = r {
+            println!("{e}");
+            std::process::exit(1);
+        }
         return;
     }
     if args.iter().any(|a| a == "--record-selftest") {
@@ -110,7 +183,11 @@ fn main() {
     chain.push(eframe::Renderer::Glow);
     for r in chain {
         let s = start.clone();
-        match eframe::run_native(NAME, options(r), Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, s))))) {
+        match eframe::run_native(NAME, options(r), Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            system::quit_asks();
+            Ok(Box::new(App::new(&cc.egui_ctx, s)))
+        })) {
             Ok(()) => return,
             Err(e) => eprintln!("{e}"),
         }

@@ -27,7 +27,7 @@ pub fn tool(ui: &mut Ui, p: &Palette, icon: &str, label: &str, color: Color32, o
     let q = ui.painter();
     q.text(pos2(rect.center().x, rect.top() + size.y * 0.37), Align2::CENTER_CENTER, icon, reg(if big { 27.0 } else { 21.0 }), dim(color));
     q.text(pos2(rect.center().x, rect.bottom() - size.y * 0.18), Align2::CENTER_CENTER, label, reg(if big { 12.5 } else { 10.5 }), dim(p.text));
-    r.on_hover_text(hint)
+    r.on_hover_text(crate::system::words(hint))
 }
 
 /// Only an icon; its name shows when the mouse rests on it.
@@ -36,7 +36,7 @@ pub fn icon(ui: &mut Ui, p: &Palette, icon: &str, color: Color32, size: f32, on:
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, on, hint));
     back(ui, rect, &r, on, p, true);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, reg(size * 0.62), if on { color } else { color.gamma_multiply(0.32) });
-    r.on_hover_text(hint)
+    r.on_hover_text(crate::system::words(hint))
 }
 
 /// A wide row: icon, name and one line of explanation.

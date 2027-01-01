@@ -1,5 +1,6 @@
 //! A sound in memory, the picture data for drawing it, and the plain edits (cut, paste, fades, louder).
 
+use crate::tags::Tags;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -40,11 +41,15 @@ impl Channel {
 pub struct Sound {
     pub rate: u32,
     pub ch: Vec<Channel>,
+    /// Title, artist and so on: they stay with the sound through every change.
+    pub tags: Arc<Tags>,
+    /// Places the user marked, in order.
+    pub marks: Arc<Vec<usize>>,
 }
 
 impl Sound {
     pub fn new(rate: u32, ch: Vec<Vec<f32>>) -> Sound {
-        Sound { rate, ch: ch.into_iter().map(Channel::new).collect() }
+        Sound { rate, ch: ch.into_iter().map(Channel::new).collect(), tags: Default::default(), marks: Default::default() }
     }
     pub fn len(&self) -> usize {
         self.ch.first().map_or(0, |c| c.data.len())
@@ -53,13 +58,73 @@ impl Sound {
         samples as f64 / self.rate as f64
     }
     fn map(&self, f: impl Fn(&[f32]) -> Vec<f32>) -> Sound {
-        Sound { rate: self.rate, ch: self.ch.iter().map(|c| Channel::new(f(&c.data))).collect() }
+        Sound { ch: self.ch.iter().map(|c| Channel::new(f(&c.data))).collect(), ..self.clone() }
+    }
+    /// One channel: the middle of all. More: missing ones are copied, surplus ones mixed in.
+    pub fn in_channels(&self, n: usize) -> Sound {
+        let now = self.ch.len();
+        if n == now {
+            return self.clone();
+        }
+        let mean = |of: &[usize]| (0..self.len()).map(|i| of.iter().map(|c| self.ch[*c].data[i]).sum::<f32>() / of.len() as f32).collect::<Vec<f32>>();
+        let ch = (0..n).map(|c| match () {
+            _ if n == 1 => mean(&(0..now).collect::<Vec<_>>()),
+            _ if now < n => self.ch[c.min(now - 1)].data.to_vec(),
+            _ => mean(&(c..now).step_by(n).collect::<Vec<_>>()),
+        });
+        Sound { tags: self.tags.clone(), marks: self.marks.clone(), ..Sound::new(self.rate, ch.collect()) }
+    }
+    /// The same sound at another rate, with a long, steep filter.
+    pub fn at_rate(&self, rate: u32) -> Sound {
+        if rate == self.rate || rate == 0 {
+            return self.clone();
+        }
+        const HALF: usize = 48;
+        const FINE: usize = 512;
+        // Going down, everything the new rate cannot hold is filtered away.
+        let cut = (rate as f64 / self.rate as f64).min(1.0) * 0.96;
+        let bessel = |x: f64| (1..40).fold((1.0, 1.0), |(sum, t), k| { let t = t * (x / 2.0 / k as f64).powi(2); (sum + t, t) }).0;
+        let table: Vec<f32> = (0..=HALF * FINE + 1).map(|i| {
+            let x = i as f64 / FINE as f64;
+            let w = bessel(9.0 * (1.0 - (x / HALF as f64).powi(2)).max(0.0).sqrt()) / bessel(9.0);
+            let y = std::f64::consts::PI * x;
+            (w * if i == 0 { 1.0 } else { y.sin() / y } * cut) as f32
+        }).collect();
+        let len = (self.len() as u64 * rate as u64).div_ceil(self.rate as u64) as usize;
+        let reach = HALF as f64 / cut;
+        let one = |d: &[f32], from: usize, to: &mut [f32]| for (k, o) in to.iter_mut().enumerate() {
+            let at = (from + k) as f64 * self.rate as f64 / rate as f64;
+            let first = (at - reach).ceil().max(0.0) as usize;
+            let last = ((at + reach).floor() as usize).min(d.len() - 1);
+            let mut sum = 0.0;
+            for (j, v) in d.iter().enumerate().take(last + 1).skip(first) {
+                let x = (j as f64 - at).abs() * cut * FINE as f64;
+                let i = x as usize;
+                let f = (x - i as f64) as f32;
+                sum += v * (table[i] + (table[i + 1] - table[i]) * f);
+            }
+            *o = sum;
+        };
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+        let ch = self.ch.iter().map(|c| {
+            let mut out = vec![0.0; len];
+            let size = len.div_ceil(threads).max(1);
+            std::thread::scope(|s| for (i, part) in out.chunks_mut(size).enumerate() {
+                let one = &one;
+                s.spawn(move || one(&c.data, i * size, part));
+            });
+            out
+        });
+        let marks = self.marks.iter().map(|m| (*m as u64 * rate as u64 / self.rate as u64) as usize).collect();
+        Sound { tags: self.tags.clone(), marks: Arc::new(marks), ..Sound::new(rate, ch.collect()) }
     }
     pub fn part(&self, r: Range<usize>) -> Sound {
-        self.map(|d| d[r.clone()].to_vec())
+        let marks = self.marks.iter().filter(|m| r.contains(m)).map(|m| m - r.start).collect();
+        Sound { marks: Arc::new(marks), ..self.map(|d| d[r.clone()].to_vec()) }
     }
     pub fn without(&self, r: Range<usize>) -> Sound {
-        self.map(|d| [&d[..r.start], &d[r.end..]].concat())
+        let marks = self.marks.iter().filter(|m| !r.contains(m)).map(|m| if *m >= r.end { m - r.len() } else { *m }).collect();
+        Sound { marks: Arc::new(marks), ..self.map(|d| [&d[..r.start], &d[r.end..]].concat()) }
     }
     /// Puts `other` in place of `r` (an empty stretch: puts it between). A missing channel is filled from the first one.
     pub fn with(&self, r: Range<usize>, other: &Sound) -> Sound {
@@ -67,9 +132,12 @@ impl Sound {
             let o = other.ch.get(i).or(other.ch.first());
             Channel::new([&c.data[..r.start], o.map_or(&[][..], |o| &o.data[..]), &c.data[r.end..]].concat())
         });
-        Sound { rate: self.rate, ch: ch.collect() }
+        let old = self.marks.iter();
+        let marks = old.clone().filter(|m| **m < r.start).copied().chain(other.marks.iter().map(|m| m + r.start)).chain(old.filter(|m| **m >= r.end).map(|m| m - r.len() + other.len())).collect();
+        Sound { ch: ch.collect(), marks: Arc::new(marks), ..self.clone() }
     }
     /// Changes the samples in `r`: `f` gets the sample and its place in the stretch, 0 to 1.
+    #[cfg(test)]
     pub fn shaped(&self, r: Range<usize>, f: impl Fn(f32, f32) -> f32) -> Sound {
         let n = r.len().saturating_sub(1).max(1) as f32;
         self.map(|d| {
@@ -77,13 +145,6 @@ impl Sound {
             for (i, v) in d[r.clone()].iter_mut().enumerate() {
                 *v = f(*v, i as f32 / n);
             }
-            d
-        })
-    }
-    pub fn reversed(&self, r: Range<usize>) -> Sound {
-        self.map(|d| {
-            let mut d = d.to_vec();
-            d[r.clone()].reverse();
             d
         })
     }
@@ -158,6 +219,10 @@ pub fn spectrum(data: &[f32], rate: u32, bars: usize) -> Vec<f32> {
     let edge = |i: usize| (40.0 * 450f32.powf(i as f32 / bars as f32) * N as f32 / rate as f32) as usize;
     (0..bars).map(|b| {
         let (a, z) = (edge(b).max(1), edge(b + 1).min(N / 2 - 1));
+        // Higher than a low sample rate can hold.
+        if a >= N / 2 {
+            return -120.0;
+        }
         let top = (a..=z.max(a)).map(|i| re[i].hypot(im[i])).fold(0.0, f32::max) / (N as f32 / 4.0);
         20.0 * top.max(1e-6).log10()
     }).collect()
@@ -171,6 +236,21 @@ mod tests {
         Sound::new(100, vec![(0..10).map(|v| v as f32 / 10.0).collect(), vec![0.5; 10]])
     }
     #[test]
+    fn other_rates_and_channels() {
+        let wave = |hz: f32, rate: u32| -> Vec<f32> { (0..rate).map(|i| (std::f64::consts::TAU * hz as f64 * i as f64 / rate as f64).sin() as f32 * 0.5).collect() };
+        for (a, b) in [(44100, 48000), (48000, 44100), (96000, 44100), (8000, 48000), (48000, 8000)] {
+            let s = Sound::new(a, vec![wave(1000.0, a)]).at_rate(b);
+            assert_eq!((s.rate, s.len()), (b, b as usize));
+            let worst = s.ch[0].data.iter().zip(wave(1000.0, b)).skip(b as usize / 10).take(b as usize * 8 / 10).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            assert!(worst < 5e-5, "{a} to {b}: {worst}");
+        }
+        // 5000 Hz does not fit into 8000 samples a second: it must vanish, not come back as another tone.
+        assert!(Sound::new(48000, vec![wave(5000.0, 48000)]).at_rate(8000).loudest(800..7200) < 5e-5);
+        let s = Sound::new(8000, vec![vec![0.2; 10], vec![0.4; 10]]);
+        assert!((s.in_channels(1).ch[0].data[3] - 0.3).abs() < 1e-6);
+        assert_eq!(s.in_channels(1).in_channels(2).ch.len(), 2);
+    }
+    #[test]
     fn edits() {
         let a = s();
         assert_eq!(&*a.part(2..4).ch[0].data, &[0.2, 0.3]);
@@ -181,14 +261,25 @@ mod tests {
         assert_eq!(back.ch[1].data, a.ch[1].data);
         let f = a.shaped(0..10, |v, k| v * k);
         assert_eq!((f.ch[1].data[0], f.ch[1].data[9]), (0.0, 0.5));
-        assert_eq!(a.reversed(0..10).ch[0].data[0], 0.9);
         assert_eq!(a.loudest(0..10), 0.9);
+    }
+    #[test]
+    fn markers_stay_with_their_sound() {
+        let a = Sound { marks: Arc::new(vec![1, 4, 8]), ..s() };
+        assert_eq!(*a.without(2..6).marks, [1, 4]);
+        assert_eq!(*a.part(3..9).marks, [1, 5]);
+        assert_eq!(*a.with(2..2, &a.part(0..3)).marks, [1, 3, 7, 11]);
+        assert_eq!(*a.at_rate(200).marks, [2, 8, 16]);
     }
     #[test]
     fn coarse_picture_matches_samples() {
         let d = demo(1.0);
         let (l, h) = d.ch[0].range(0..d.len()).unwrap();
         assert_eq!((l, h), low_high(&d.ch[0].data));
+    }
+    #[test]
+    fn spectrum_of_low_rates() {
+        assert!([4000, 8000, 11025, 192_000].iter().all(|r| spectrum(&[0.1; 2048], *r, 28).len() == 28));
     }
     #[test]
     fn spectrum_finds_a_tone() {
