@@ -277,7 +277,7 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
                     ui.set_width((ui.available_width() * 0.5 - 8.0).min(350.0));
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for (f, _, n, what, best) in FORMATS {
-                        let can = f != Format::M4a || cfg!(any(windows, target_os = "macos"));
+                        let can = f != Format::M4a || crate::system::m4a();
                         let mark = if o.format == f { icons::CHECK_CIRCLE } else { icons::FILE_MUSIC };
                         if row(ui, p, mark, if o.format == f { p.good } else { p.text_muted }, &format!("{n}: {what}"), best, can).clicked() {
                             o.format = f;
@@ -395,7 +395,7 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Kind of file:");
                         for (f, _, n, what, best) in FORMATS {
-                            if ui.add_enabled(f != Format::M4a || cfg!(any(windows, target_os = "macos")), egui::Button::selectable(o.format == f, n)).on_hover_text(format!("{what}. {best}")).clicked() { o.format = f }
+                            if ui.add_enabled(f != Format::M4a || crate::system::m4a(), egui::Button::selectable(o.format == f, n)).on_hover_text(format!("{what}. {best}")).clicked() { o.format = f }
                         }
                     });
                     egui::CollapsingHeader::new("Quality and other options").show(ui, |ui| save_options(ui, p, &mut o, &sound));
@@ -783,7 +783,7 @@ fn record(ui: &mut Ui, p: &Palette, r: &mut Recorder, keep: &mut bool, done: &mu
     ];
     for (title, icon, is) in groups {
         let any = r.list.iter().any(|s| is(&s.kind));
-        if running && !r.list.iter().any(|s| is(&s.kind) && s.chosen) || !any && !cfg!(windows) && icon == icons::MUSIC {
+        if running && !r.list.iter().any(|s| is(&s.kind) && s.chosen) || !any && cfg!(target_os = "macos") && icon == icons::MUSIC {
             continue;
         }
         ui.add_space(4.0);

@@ -1,6 +1,6 @@
 [package]
 name = "sonusmedicus"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.94"
 publish = false
@@ -48,7 +48,10 @@ eframe = { version = "=0.33.3", default-features = false, features = ["default_f
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
 # Finding and recording the sound of single programs (the version cpal uses).
 windows-core = "0.62"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -57,6 +60,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# PulseAudio, and PipeWire through the same door: devices, and the sound of single programs (the version cpal uses).
+cpal = { version = "0.18", features = ["pulseaudio"] }
+pulseaudio = "0.3"
+futures = { version = "0.3", default-features = false, features = ["executor"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wayland"] }
 

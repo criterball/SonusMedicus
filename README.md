@@ -1,11 +1,11 @@
 # SonusMedicus
 
 A sound editor that a complete beginner can use, with the tools an expert expects. "Sonus medicus" is Latin for "sound doctor".
-Free software, GNU GPL version 3 or later. Written in Rust. For Windows 10 and 11, and macOS; Linux is planned.
+Free software, GNU GPL version 3 or later. Written in Rust. For Windows 10 and 11, Linux and macOS.
 
 ![The window with a made-up song](docs/screenshots/simple.png)
 
-> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.7.2), shared as it
+> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.8.0), shared as it
 > is, without any warranty and without support. Keep a backup of every recording and file that matters to you, and work on copies.
 > Mind your ears and your speakers: start quietly.
 
@@ -26,6 +26,8 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 ## State
 - **Windows**: recording, playing and editing are in use by the creator, and being tested. Some newer parts (hearing yourself, softer
   music under speech) have been tested only automatically so far.
+- **Linux**: new. Tested on Linux Mint 22.3 in a virtual machine without a real sound device: the window, files, playing, and recording the
+  computer's sound and single programs. **Real microphones and speakers on Linux have not been tested yet.**
 - **macOS**: less tested. The window, editing, files and AI tools were tried on macOS 26 on a virtual Intel Mac without a sound
   device. **Playing and recording on a Mac, and Macs with Apple processors, have not been tested yet.**
 
@@ -36,7 +38,7 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 - **Save** as MP3, WAV, FLAC, M4A, OGG, OPUS and AIFF, each with its options: quality, fineness, sample rate,
   channels and more. The usual options are good; a beginner need not touch them.
 - **Record** a microphone, line in, everything the computer plays, or one program alone: a browser, a game, a player
-  (single programs: Windows 10 version 2004 or later). Several sources at once, mixed or each for itself. Every source shows how loud
+  (single programs: Windows 10 version 2004 or later, and Linux). Several sources at once, mixed or each for itself. Every source shows how loud
   it is right now, and "Find it for me" listens for five seconds and ticks the one with sound.
 - The Record window shows **needle meters and a spectrum** of what comes in, and has ready-made choices: Voice, Interview, Music,
   Old record, Cassette. Under "More options": rumble, humming, evening out loud and quiet, limiter, start with the first sound, stop
@@ -57,7 +59,8 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 - The automatic start takes the level **you** choose: pull the line in the live bar (or let the program decide).
 - While recording you can **hear yourself** in headphones, and music can get **softer while someone speaks**.
 - Several sounds at once, as tabs or as windows inside the program.
-- Cut, copy, paste, mix, delete, keep only this, undo and redo, zoom.
+- Cut, copy, paste, mix, delete, keep only this, undo and redo, zoom. Undo remembers only what a step changed, and moves old steps to
+  the disk when they become too much for the memory; they vanish when the program ends.
 - **Clean and restore**: "Fix my recording" in one go, or hiss, humming (it finds the exact place), clicks and crackle, and silence
   between words, each for itself.
 - **Loudness**: louder / quieter, best loudness, fades, even out loudness (compressor), stop distortion (limiter).
@@ -69,7 +72,7 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 - The full view has a toolbar you can arrange: choose the buttons and drag them into your order.
 
 ## What comes next
-Linux, undo that needs less memory, and a few more kinds of files.
+Tests with real sound devices on Linux and macOS, and a few more kinds of files.
 
 ## Good to know
 - No installation. Settings are kept in the folder `SonusMedicusData` beside the program. No sound and no information about you is sent anywhere. The program
@@ -83,15 +86,25 @@ Linux, undo that needs less memory, and a few more kinds of files.
 ## macOS
 
 - For Apple and Intel processors, macOS 11 or newer. Recording what the computer plays needs macOS 14.6; recording one single program
-  works only on Windows.
+  works only on Windows and Linux.
 - Drag the folder SonusMedicus out of the disk image to a place of your own. The app is not signed by Apple, so the first start is
   refused: open System Settings, Privacy & Security, and choose "Open Anyway".
 - Settings, recordings and AI models lie in `SonusMedicusData` beside the app. If the app is in the Applications folder, they lie in
   `Library/Application Support/SonusMedicus` of your user folder.
 - macOS asks once whether the microphone and the computer's sound may be recorded. Use Cmd where this text says Ctrl.
 
+## Linux
+- For 64-bit Intel and AMD processors, and systems as new as Linux Mint 22, Ubuntu 24.04 or Debian 13 (glibc 2.39).
+- **AppImage**: nothing is installed. Allow the file to run (Properties, Permissions, or `chmod +x`) and open it. Settings, recordings and
+  AI models lie in `SonusMedicusData` beside it.
+- **.deb**: open it with the software installer, or `sudo apt install ./sonusmedicus_0.8.0_amd64.deb`. SonusMedicus is then in the menu;
+  its things lie in `.local/share/SonusMedicus` of your home folder. Removing the package leaves that folder alone.
+- Recording what the computer or one program plays needs PipeWire or PulseAudio, which nearly every desktop has.
+- Saving M4A and reading WMA and some others uses `ffmpeg`, if it is installed.
+
 ## Building
-With a current Rust (made with 1.98): `cargo build --release` in `app`. `scripts/build-x64.sh` makes the published Windows program, `scripts/make-mac-app.sh` on a Mac the app and its disk image.
+With a current Rust (made with 1.98): `cargo build --release` in `app`. `scripts/build-x64.sh` makes the published Windows program, `scripts/make-mac-app.sh` on a Mac the app and its disk image,
+`scripts/make-linux.sh` on Linux the .deb and the AppImage.
 `cargo test` runs the tests, `SonusMedicus --record-selftest` tests recording with a tone too quiet to hear.
 
 ## Thanks

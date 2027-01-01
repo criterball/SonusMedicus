@@ -8,6 +8,7 @@ use crate::live::{self, Made};
 use crate::old::Raw;
 use crate::player::{Player, Shared};
 use crate::meter::{self, Dial, Needle};
+use crate::past::Step;
 use crate::picture::{self, clock, Look, Visual};
 use crate::settings::Settings;
 use crate::sound::{self, Sound};
@@ -52,8 +53,8 @@ pub struct Doc {
     pub changed: bool,
     /// Safety copies of a recording that is not saved yet.
     kept: Vec<Arc<Kept>>,
-    undo: Vec<(String, Sound, Range<usize>)>,
-    redo: Vec<(String, Sound, Range<usize>)>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
 }
 
 impl Doc {
@@ -77,25 +78,28 @@ impl Doc {
         let old = std::mem::replace(&mut self.sound, new);
         let sel = std::mem::replace(&mut self.look.select, select);
         self.changed = true;
-        self.undo.push((what.into(), old, sel));
+        self.undo.push(Step::new(what, sel, &old, &self.sound));
         self.redo.clear();
+        crate::past::tidy(self.undo.iter(), crate::settings::folder());
         if whole {
             (self.look.from, self.look.to) = (0.0, self.sound.len() as f64);
         }
         self.fit();
     }
-    fn step(&mut self, back: bool) -> Option<String> {
+    fn step(&mut self, back: bool) -> Option<Result<String, String>> {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let (what, s, sel) = from.pop()?;
+        // If it cannot be read back, nothing changes.
+        let s = match from.last()?.apply(&self.sound) { Ok(s) => s, Err(e) => return Some(Err(e)) };
+        let Step { what, select, .. } = from.pop()?;
         let whole = self.look.to - self.look.from >= self.sound.len() as f64 - 1.0;
         self.changed = true;
         let old = std::mem::replace(&mut self.sound, s);
-        to.push((what.clone(), old, std::mem::replace(&mut self.look.select, sel)));
+        to.push(Step::new(&what, std::mem::replace(&mut self.look.select, select), &old, &self.sound));
         if whole {
             (self.look.from, self.look.to) = (0.0, self.sound.len() as f64);
         }
         self.fit();
-        Some(what)
+        Some(Ok(what))
     }
 }
 
@@ -470,7 +474,7 @@ impl App {
             Cmd::Undo | Cmd::Redo => {
                 self.playing = false;
                 if let Some(w) = d.step(c == Cmd::Undo) {
-                    self.note = format!("{}: {w}", if c == Cmd::Undo { "Undone" } else { "Done again" });
+                    self.note = match w { Ok(w) => format!("{}: {w}", if c == Cmd::Undo { "Undone" } else { "Done again" }), Err(e) => e };
                 }
             }
             Cmd::Cut | Cmd::Copy | Cmd::Delete => {

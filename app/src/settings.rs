@@ -38,7 +38,21 @@ pub fn folder() -> Option<PathBuf> {
     HERE.get_or_init(find).clone()
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Beside the AppImage or the program. A program installed for everybody keeps its things in the user's own folder.
+#[cfg(target_os = "linux")]
+fn find() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // Only if this is really that AppImage, and not a program started by another one.
+    let image = std::env::var_os("APPDIR").filter(|d| exe.starts_with(d)).and_then(|_| std::env::var_os("APPIMAGE")).map(PathBuf::from);
+    let beside = image.as_deref().unwrap_or(&exe).parent()?;
+    let d = beside.join("SonusMedicusData");
+    if !beside.starts_with("/usr") && !beside.starts_with("/opt") && std::fs::create_dir_all(&d).is_ok() {
+        return Some(d);
+    }
+    let own = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    Some(own.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?.join("SonusMedicus"))
+}
+#[cfg(windows)]
 fn find() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("SonusMedicusData"))
 }

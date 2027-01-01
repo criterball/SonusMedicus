@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SonusMedicus
+GenericName=Sound Editor
+Comment=Record, cut, repair and save sound
+Exec=sonusmedicus %F
+Icon=sonusmedicus
+Terminal=false
+StartupWMClass=sonusmedicus
+Categories=AudioVideo;Audio;AudioVideoEditing;Recorder;
+Keywords=sound;audio;music;record;cut;noise;mp3;wav;split;
+MimeType=audio/mpeg;audio/x-wav;audio/vnd.wave;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/x-opus+ogg;audio/mp4;audio/x-m4a;audio/x-aiff;audio/aiff;audio/basic;audio/AMR;audio/x-mod;audio/x-xm;audio/x-s3m;audio/x-it;

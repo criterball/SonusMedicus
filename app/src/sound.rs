@@ -20,8 +20,11 @@ fn low_high(s: &[f32]) -> (f32, f32) {
 
 impl Channel {
     pub fn new(data: Vec<f32>) -> Channel {
+        Channel::shared(Arc::new(data))
+    }
+    pub fn shared(data: Arc<Vec<f32>>) -> Channel {
         let peaks = data.chunks(BLOCK).map(low_high).collect();
-        Channel { data: Arc::new(data), peaks: Arc::new(peaks) }
+        Channel { data, peaks: Arc::new(peaks) }
     }
     /// Lowest and highest value in a stretch: exact for short stretches, from the coarse data for long ones.
     pub fn range(&self, r: Range<usize>) -> Option<(f32, f32)> {

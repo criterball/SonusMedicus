@@ -391,7 +391,7 @@ mod tests {
         let mut list = vec![("cbr.mp3", Options { mp3_rate: 192, mp3_joint: false, ..base.clone() }), ("vbr.mp3", Options { mp3_variable: true, ..base.clone() }), ("low.mp3", Options { rate: 22050, channels: 1, mp3_rate: 320, ..base.clone() }),
             ("a.ogg", Options { format: Format::Ogg, ..base.clone() }), ("mono.ogg", Options { format: Format::Ogg, channels: 1, ogg_quality: 3.0, ..base.clone() }),
             ("a.opus", Options { format: Format::Opus, ..base.clone() }), ("even.opus", Options { format: Format::Opus, opus_way: 2, opus_rate: 96, ..base.clone() }), ("speech.opus", Options { format: Format::Opus, opus_for: 1, channels: 1, opus_rate: 48, ..base.clone() })];
-        if cfg!(any(windows, target_os = "macos")) {
+        if crate::system::m4a() {
             list.push(("a.m4a", Options { format: Format::M4a, ..base.clone() }));
             list.push(("mono.m4a", Options { format: Format::M4a, channels: 1, m4a_rate: 96, ..base }));
         }
@@ -406,7 +406,9 @@ mod tests {
             for c in 0..r.ch.len() {
                 let (best, late) = (0..3000).map(|k| (differ(&want.ch[c].data, &r.ch[c].data, k), k)).fold((1.0, 0), |a, b| if b.0 < a.0 { b } else { a });
                 eprintln!("{name}: {late} samples late");
-                assert!(best < 0.05, "{name}, channel {c}: {best}");
+                // The maker inside ffmpeg (Linux) is less exact with bare tones than those of Windows and macOS.
+                let most = if cfg!(target_os = "linux") && name.ends_with("m4a") { 0.25 } else { 0.05 };
+                assert!(best < most, "{name}, channel {c}: {best}");
             }
             let size = std::fs::metadata(&p).unwrap().len() as f64;
             eprintln!("{name}: {size} bytes, expected {}, length {:.3}", o.size(&s), r.seconds(r.len()));
@@ -425,7 +427,7 @@ mod tests {
             let marks = if n == "few" { vec![] } else { vec![0, 4410, 22050, 40000] };
             let s = Sound { tags: Arc::new(tags.clone()), marks: Arc::new(marks.clone()), ..crate::sound::demo(1.0) };
             for (f, e) in [(Format::Mp3, "mp3"), (Format::Wav, "wav"), (Format::Aiff, "aiff"), (Format::Flac, "flac"), (Format::Ogg, "ogg"), (Format::Opus, "opus"), (Format::M4a, "m4a")] {
-                if f == Format::M4a && !cfg!(any(windows, target_os = "macos")) { continue }
+                if f == Format::M4a && !crate::system::m4a() { continue }
                 let p = d.join(format!("{n}.{e}"));
                 save(&s, f, &p, &Progress::default()).unwrap();
                 let (r, note) = open(&p, &Progress::default()).unwrap();

@@ -13,6 +13,7 @@ mod kept;
 mod live;
 mod split;
 mod meter;
+mod past;
 mod picture;
 mod player;
 mod old;

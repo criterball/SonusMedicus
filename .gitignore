@@ -8,3 +8,4 @@ __pycache__/
 /docs/NAME-IDEAS.txt
 /docs/STATUS.md
 /scripts/mactest.sh
+/scripts/linuxvm.sh

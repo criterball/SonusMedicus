@@ -4,59 +4,128 @@ use crate::files::Progress;
 use crate::sound::Sound;
 use std::path::Path;
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn open(_: &Path, _: &Progress) -> Result<Sound, String> {
-    Err("Not on this system.".into())
-}
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn save_m4a(_: &Sound, _: u32, _: &Path, _: &Progress) -> Result<(), String> {
-    Err("M4A files can be made only on Windows and macOS so far.".into())
+#[cfg(target_os = "linux")]
+pub use lin::{m4a, open, save_m4a};
+/// Can M4A files be made here?
+#[cfg(not(target_os = "linux"))]
+pub fn m4a() -> bool {
+    true
 }
 #[cfg(windows)]
 pub use win::{open, save_m4a};
 #[cfg(target_os = "macos")]
 pub use mac::{newer, open, quit_asks, save_m4a};
 
+/// How much room the disk of this folder has left.
+pub fn free(folder: &Path) -> Option<u64> {
+    let there = folder.ancestors().find(|f| f.is_dir())?;
+    #[cfg(windows)]
+    {
+        let mut n = 0;
+        unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&windows::core::HSTRING::from(there), Some(&mut n), None, None) }.ok()?;
+        Some(n)
+    }
+    #[cfg(unix)]
+    {
+        let p = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(there.as_os_str())).ok()?;
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        (unsafe { libc::statvfs(p.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    }
+}
+
 /// Keys and names as they are called on this system.
 pub fn words(s: &str) -> String {
     if cfg!(target_os = "macos") { s.replace("Ctrl+", "Cmd+") } else { s.into() }
+}
+
+/// A file that goes away by itself.
+#[cfg(unix)]
+struct Passing(std::path::PathBuf);
+#[cfg(unix)]
+impl Passing {
+    fn new() -> Passing {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        Passing(std::env::temp_dir().join(format!("SonusMedicus-{}-{}.wav", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))))
+    }
+}
+#[cfg(unix)]
+impl Drop for Passing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Waits for a converter; the user can stop it.
+#[cfg(unix)]
+fn convert(c: &mut std::process::Command, who: &str, p: &Progress) -> Result<(), String> {
+    use std::process::Stdio;
+    let bad = |e: std::io::Error| format!("{who} did not work: {e}");
+    let mut c = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(bad)?;
+    loop {
+        if let Some(s) = c.try_wait().map_err(bad)? {
+            return if s.success() { Ok(()) } else { Err(format!("{who} did not accept this sound.")) };
+        }
+        if p.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err(String::new());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn plain_wav(s: &Sound, to: &Path, p: &Progress) -> Result<(), String> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(to).map_err(crate::files::plain)?);
+    crate::save::write(s, &crate::save::Options { format: crate::save::Format::Wav, ..Default::default() }, &mut f, p)?;
+    f.into_inner().map(|_| ()).map_err(|e| crate::files::plain(e.into_error()))
+}
+
+/// Linux: with ffmpeg, if it is installed.
+#[cfg(target_os = "linux")]
+mod lin {
+    use super::*;
+    use std::process::Command;
+
+    fn ffmpeg() -> Option<&'static Path> {
+        static AT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        AT.get_or_init(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("ffmpeg")).find(|f| f.is_file())).as_deref()
+    }
+    pub fn m4a() -> bool {
+        ffmpeg().is_some()
+    }
+    const NONE: &str = "This kind of file needs the program ffmpeg. Install it with the software manager of your system, then start SonusMedicus again.";
+
+    pub fn open(path: &Path, p: &Progress) -> Result<Sound, String> {
+        let t = Passing::new();
+        // "file:" so that a name can never be taken for anything else.
+        let mut from = std::ffi::OsString::from("file:");
+        from.push(std::path::absolute(path).map_err(crate::files::plain)?);
+        convert(Command::new(ffmpeg().ok_or(NONE)?).args(["-nostdin", "-v", "error", "-y", "-i"]).arg(from).args(["-map", "0:a:0", "-c:a", "pcm_f32le", "-f", "wav"]).arg(&t.0), "ffmpeg", p)?;
+        crate::files::open(&t.0, p).map(|s| s.0)
+    }
+    pub fn save_m4a(s: &Sound, kbps: u32, path: &Path, p: &Progress) -> Result<(), String> {
+        let at = ffmpeg().ok_or(NONE)?;
+        let t = Passing(path.with_extension("wav.part"));
+        plain_wav(&if s.rate > 48000 { s.at_rate(48000) } else { s.clone() }, &t.0, p)?;
+        let mut to = std::ffi::OsString::from("file:");
+        to.push(std::path::absolute(path).map_err(crate::files::plain)?);
+        convert(Command::new(at).args(["-nostdin", "-v", "error", "-y", "-i"]).arg(&t.0).args(["-map", "0:a:0", "-map_metadata", "-1", "-c:a", "aac", "-b:a", &format!("{kbps}k"), "-f", "ipod"]).arg(to), "ffmpeg", p)
+    }
 }
 
 /// macOS brings a converter of its own, /usr/bin/afconvert.
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-    use std::sync::atomic::Ordering::Relaxed;
-
-    /// Goes away by itself.
-    struct Passing(PathBuf);
-    impl Drop for Passing {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
+    use std::process::Command;
 
     fn convert(args: &[&str], from: &Path, to: &Path, p: &Progress) -> Result<(), String> {
-        let bad = |e: std::io::Error| format!("The converter of macOS did not work: {e}");
-        let mut c = Command::new("/usr/bin/afconvert").args(args).arg(from).arg(to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(bad)?;
-        loop {
-            if let Some(s) = c.try_wait().map_err(bad)? {
-                return if s.success() { Ok(()) } else { Err("The converter of macOS did not accept this sound.".into()) };
-            }
-            if p.cancel.load(Relaxed) {
-                let _ = c.kill();
-                let _ = c.wait();
-                return Err(String::new());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        super::convert(Command::new("/usr/bin/afconvert").args(args).arg(from).arg(to), "The converter of macOS", p)
     }
 
     pub fn open(path: &Path, p: &Progress) -> Result<Sound, String> {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let t = Passing(std::env::temp_dir().join(format!("SonusMedicus-{}-{}.wav", std::process::id(), NEXT.fetch_add(1, Relaxed))));
+        let t = Passing::new();
         convert(&["-f", "WAVE", "-d", "LEF32"], path, &t.0, p)?;
         crate::files::open(&t.0, p).map(|s| s.0)
     }
@@ -64,9 +133,7 @@ mod mac {
     pub fn save_m4a(s: &Sound, kbps: u32, path: &Path, p: &Progress) -> Result<(), String> {
         let t = Passing(path.with_extension("wav.part"));
         let s = if s.rate > 48000 { s.at_rate(48000) } else { s.clone() };
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&t.0).map_err(crate::files::plain)?);
-        crate::save::write(&s, &crate::save::Options { format: crate::save::Format::Wav, ..Default::default() }, &mut f, p)?;
-        f.into_inner().map_err(|e| crate::files::plain(e.into_error()))?;
+        plain_wav(&s, &t.0, p)?;
         // Small rates and one channel allow less than the wanted number.
         let mut r = Ok(());
         for k in [kbps, kbps * 2 / 3, kbps / 2, kbps / 4, 32, 16] {

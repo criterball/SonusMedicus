@@ -9,6 +9,11 @@ use crate::picture::Visual;
 use crate::player::Shared;
 use crate::sound::{from_db, Sound};
 use std::collections::VecDeque;
+#[cfg(windows)]
+use win as programs;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod programs;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -192,8 +197,8 @@ pub struct Source {
     rate: u32,
     channels: usize,
     stream: Option<cpal::Stream>,
-    #[cfg(windows)]
-    program: Option<win::Capture>,
+    #[cfg(any(windows, target_os = "linux"))]
+    program: Option<programs::Capture>,
 }
 
 fn listen<T: cpal::SizedSample>(d: &cpal::Device, c: cpal::StreamConfig, tap: Arc<Tap>) -> Result<cpal::Stream, cpal::Error>
@@ -302,10 +307,10 @@ impl Ears {
 
 impl Source {
     fn new(kind: Kind, name: String, sub: &str) -> Source {
-        Source { kind, name, sub: sub.into(), chosen: false, problem: None, level: 0.0, quiet: 1e9, best: 0.0, least: 1.0, gain: 0.0, room: None, seen: 0, idle: 1.0, chain: None, window: VecDeque::new(), rising: Rising::default(), tap: Arc::default(), rate: 48000, channels: 2, stream: None, #[cfg(windows)] program: None }
+        Source { kind, name, sub: sub.into(), chosen: false, problem: None, level: 0.0, quiet: 1e9, best: 0.0, least: 1.0, gain: 0.0, room: None, seen: 0, idle: 1.0, chain: None, window: VecDeque::new(), rising: Rising::default(), tap: Arc::default(), rate: 48000, channels: 2, stream: None, #[cfg(any(windows, target_os = "linux"))] program: None }
     }
     fn device(kind: Kind, d: &cpal::Device, usual: bool) -> Source {
-        let name = d.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "Unknown device".into());
+        let name = d.description().map(|d| d.name().trim_start_matches("Monitor of ").to_string()).unwrap_or_else(|_| "Unknown device".into());
         let sub = match (kind, usual) {
             (Kind::Mic, true) => "Microphone or line in, the usual one",
             (Kind::Mic, false) => "Microphone or line in",
@@ -315,10 +320,16 @@ impl Source {
         let mut s = Source::new(kind, name, sub);
         let r = (|| {
             // Listening on a device for playing gives what it plays.
-            let c = if kind == Kind::Mic { d.default_input_config() } else { d.default_output_config() }?;
+            let c = if kind == Kind::Mic || cfg!(target_os = "linux") { d.default_input_config() } else { d.default_output_config() }?;
             let f = c.sample_format();
-            let c: cpal::StreamConfig = c.into();
+            #[allow(unused_mut)]
+            let mut c: cpal::StreamConfig = c.into();
             (s.rate, s.channels) = (c.sample_rate, (c.channels as usize).min(2));
+            // The sound server would bring it in lumps of seconds: the meters would stand still, and gaps would be seen where none are.
+            #[cfg(target_os = "linux")]
+            {
+                c.buffer_size = cpal::BufferSize::Fixed(c.sample_rate / 50);
+            }
             let t = s.tap.clone();
             let st = match f {
                 cpal::SampleFormat::F32 => listen::<f32>(d, c, t),
@@ -378,8 +389,8 @@ pub struct Recorder {
     pub needles: [Needle; 2],
     pub visual: Visual,
     pub view: Vec<f32>,
-    #[cfg(windows)]
-    watch: Option<win::Watch>,
+    #[cfg(any(windows, target_os = "linux"))]
+    watch: Option<programs::Watch>,
 }
 
 /// Can this system record what the computer plays? macOS can since 14.6.
@@ -390,9 +401,25 @@ fn hears_itself() -> bool {
     true
 }
 
+/// Linux has a passing "monitor" beside every device for playing: what comes out of it is what is played.
+fn echoes(d: &cpal::Device) -> bool {
+    cfg!(target_os = "linux") && d.id().is_ok_and(|i| i.to_string().ends_with(".monitor"))
+}
+
+/// Devices whose playing can be recorded; the usual one is marked.
+fn heard(h: &cpal::Host) -> Vec<(cpal::Device, bool)> {
+    let out = h.default_output_device().and_then(|d| d.id().ok()).map(|i| i.to_string());
+    let id = |d: &cpal::Device| d.id().ok().map(|i| i.to_string());
+    if cfg!(target_os = "linux") {
+        let want = out.map(|o| o + ".monitor");
+        return h.input_devices().into_iter().flatten().filter(echoes).map(|d| { let u = id(&d) == want; (d, u) }).collect();
+    }
+    h.output_devices().into_iter().flatten().filter(|_| hears_itself()).map(|d| { let u = id(&d) == out; (d, u) }).collect()
+}
+
 impl Recorder {
     pub fn new() -> Recorder {
-        let mut r = Recorder { list: vec![], since: None, finding: None, found: String::new(), separate: false, keep_in: kept::folder(), keeper: None, clock: Arc::default(), off: Arc::default(), marks: vec![], checking: None, learning: None, before: false, open_options: false, loud: 0.0, ears_on: false, ears_volume: 60.0, ears_note: String::new(), ears: None, chain_of: None, dials: Default::default(), needles: Default::default(), visual: Visual::default(), view: vec![], #[cfg(windows)] watch: Some(win::Watch::start()) };
+        let mut r = Recorder { list: vec![], since: None, finding: None, found: String::new(), separate: false, keep_in: kept::folder(), keeper: None, clock: Arc::default(), off: Arc::default(), marks: vec![], checking: None, learning: None, before: false, open_options: false, loud: 0.0, ears_on: false, ears_volume: 60.0, ears_note: String::new(), ears: None, chain_of: None, dials: Default::default(), needles: Default::default(), visual: Visual::default(), view: vec![], #[cfg(any(windows, target_os = "linux"))] watch: Some(programs::Watch::start()) };
         r.scan();
         r
     }
@@ -408,7 +435,7 @@ impl Recorder {
         list[0].chosen = true;
         list[3].chosen = true;
         list[4].problem = Some("Another program uses it alone".into());
-        let mut r = Recorder { list, since: None, finding: None, found: String::new(), separate: false, keep_in: None, keeper: None, clock: Arc::default(), off: Arc::default(), marks: vec![], checking: None, learning: None, before: false, open_options: false, loud: 0.0, ears_on: false, ears_volume: 60.0, ears_note: String::new(), ears: None, chain_of: None, dials: Default::default(), needles: Default::default(), visual: Visual::default(), view: vec![], #[cfg(windows)] watch: None };
+        let mut r = Recorder { list, since: None, finding: None, found: String::new(), separate: false, keep_in: None, keeper: None, clock: Arc::default(), off: Arc::default(), marks: vec![], checking: None, learning: None, before: false, open_options: false, loud: 0.0, ears_on: false, ears_volume: 60.0, ears_note: String::new(), ears: None, chain_of: None, dials: Default::default(), needles: Default::default(), visual: Visual::default(), view: vec![], #[cfg(any(windows, target_os = "linux"))] watch: None };
         let d = crate::sound::demo(4.0);
         for i in 0..60 {
             let a = 80000 + i * 882;
@@ -423,13 +450,12 @@ impl Recorder {
         let first = self.list.is_empty();
         self.list.clear();
         let h = cpal::default_host();
-        let id = |d: Option<cpal::Device>| d.and_then(|d| d.id().ok());
-        let (out, mic) = (id(h.default_output_device()), id(h.default_input_device()));
-        for d in h.output_devices().into_iter().flatten().filter(|_| hears_itself()) {
-            self.list.push(Source::device(Kind::Speakers, &d, d.id().ok() == out));
+        let mic = h.default_input_device().and_then(|d| d.id().ok());
+        for (d, usual) in heard(&h) {
+            self.list.push(Source::device(Kind::Speakers, &d, usual));
         }
         // Listening to the speakers of a Mac makes a passing device that is no microphone.
-        for d in h.input_devices().into_iter().flatten().filter(|d| !d.description().is_ok_and(|d| d.name().starts_with("Cpal loopback"))) {
+        for d in h.input_devices().into_iter().flatten().filter(|d| !d.description().is_ok_and(|d| d.name().starts_with("Cpal loopback")) && !echoes(d)) {
             self.list.push(Source::device(Kind::Mic, &d, d.id().ok() == mic));
         }
         // The usual devices first.
@@ -558,24 +584,24 @@ impl Recorder {
             // Long moments are kept only if the user wants them.
             s.tap.most.store((s.rate as f32 * o.before.max(ROOM + 0.2)) as usize, Relaxed);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.watch.is_some() {
             // A ticked program is listened to at once, so that its sound can be seen before the start.
             for s in self.list.iter_mut() {
                 if let Kind::Program(pid) = s.kind {
                     if !s.chosen { s.program = None } else if s.program.is_none() && s.problem.is_none() {
-                        s.program = Some(win::Capture::start(pid, s.tap.clone()));
+                        s.program = Some(programs::Capture::start(pid, s.tap.clone()));
                     }
                 }
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let peaks = {
             let now = self.watch.as_ref().map(|w| w.list()).unwrap_or_default();
             if self.since.is_none() && self.watch.is_some() {
                 self.list.retain(|s| !matches!(s.kind, Kind::Program(p) if !s.chosen && !now.iter().any(|n| n.0 == p)));
                 // A ticked program may be silent for now; only when it has ended is it of no use.
-                self.list.retain(|s| !matches!(s.kind, Kind::Program(p) if !now.iter().any(|n| n.0 == p) && !win::lives(p)));
+                self.list.retain(|s| !matches!(s.kind, Kind::Program(p) if !now.iter().any(|n| n.0 == p) && !programs::lives(p)));
             }
             for (i, (pid, name, _)) in now.iter().enumerate() {
                 if !self.list.iter().any(|s| s.kind == Kind::Program(*pid)) && self.since.is_none() {
@@ -587,7 +613,7 @@ impl Recorder {
         for s in &mut self.list {
             #[allow(unused_mut)]
             let mut l = s.tap.level();
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Kind::Program(p) = s.kind {
                 l = l.max(peaks.iter().find(|n| n.0 == p).map_or(0.0, |n| n.2));
                 if let Some(e) = s.program.as_ref().and_then(|c| c.problem()) {
@@ -677,9 +703,9 @@ impl Recorder {
             if !o.wait {
                 s.tap.open_since(s.rate, s.channels, before);
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Kind::Program(pid) = s.kind && s.program.is_none() {
-                s.program = Some(win::Capture::start(pid, s.tap.clone()));
+                s.program = Some(programs::Capture::start(pid, s.tap.clone()));
             }
         }
         self.keeper = self.keep_in.clone().map(|f| Keeper::start(f, self.list.iter().filter(|s| s.chosen).map(|s| (s.name.clone(), s.rate, s.channels, s.tap.clone())).collect()));
@@ -760,7 +786,7 @@ impl Recorder {
         let secs = self.seconds();
         let mut out = vec![];
         for s in self.list.iter_mut() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 s.program = None;
             }
@@ -1180,9 +1206,10 @@ mod win {
 pub fn selftest() -> Result<String, String> {
     use crate::player::Player;
     let tone: Vec<f32> = (0..48000 * 9).map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / 48000.0).sin() * 1e-4).collect();
-    let d = cpal::default_host().default_output_device().ok_or("no speakers")?;
+    let h = cpal::default_host();
+    let d = heard(&h).into_iter().find(|d| d.1).ok_or("no speakers")?.0;
     let mut list = vec![Source::device(Kind::Speakers, &d, true)];
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux")) {
         list.push(Source::new(Kind::Program(std::process::id()), "this program".into(), ""));
     }
     list.iter_mut().for_each(|s| s.chosen = true);
