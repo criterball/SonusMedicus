@@ -9,6 +9,7 @@ mod convert;
 mod dialogs;
 mod effects;
 mod files;
+mod film;
 mod flac;
 mod fx;
 mod icons;

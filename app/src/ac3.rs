@@ -1,8 +1,7 @@
 //! Dolby Digital (AC3) and Dolby Digital Plus (E-AC3): the sound of DVDs and many films, as a file of its own or inside a film.
 
-use crate::files::Progress;
+use crate::files::{remark, Pile, Progress};
 use crate::old::Opened;
-use crate::sound::Sound;
 use oxideav_ac3::{container::parse_sync_frame, decoder, DrcMode, DrcSettings};
 use oxideav_core::{CodecId, CodecParameters, Decoder, Error, Frame, Packet, TimeBase};
 use std::sync::atomic::Ordering::Relaxed;
@@ -18,33 +17,31 @@ impl Ac3 {
         let kind = CodecParameters::audio(CodecId::new(if f.eac3 { "eac3" } else { "ac3" }));
         Some(Ac3 { d: decoder::make_decoder_with_drc(&kind, drc).ok()?, rate: f.sample_rate, damaged: 0 })
     }
-    pub fn give(&mut self, b: &[u8], ch: &mut Vec<Vec<f32>>) {
+    pub fn give(&mut self, b: &[u8], out: &mut Pile) {
         let sent = self.d.send_packet(&Packet::new(0, TimeBase::new(1, self.rate as i64), b.to_vec()));
         self.damaged += sent.is_err() as usize;
-        self.take(ch);
+        self.take(out);
     }
     /// What was still held back.
-    pub fn end(&mut self, ch: &mut Vec<Vec<f32>>) {
+    pub fn end(&mut self, out: &mut Pile) {
         let _ = self.d.flush();
-        self.take(ch);
+        self.take(out);
     }
-    fn take(&mut self, ch: &mut Vec<Vec<f32>>) {
+    fn take(&mut self, out: &mut Pile) {
         // Every round brings sound or uses up a damaged piece; the limit is only there so that it ends for certain.
         for _ in 0..10_000 {
             match self.d.receive_frame() {
                 Ok(Frame::Audio(a)) => {
                     let Some(data) = a.data.first() else { continue };
                     let n = data.len() / 2 / a.samples.max(1) as usize;
-                    if ch.is_empty() {
-                        *ch = vec![vec![]; n];
-                    }
-                    if n == 0 || n != ch.len() {
-                        self.damaged += 1;
+                    if n == 0 {
                         continue;
                     }
+                    let mut ch = vec![Vec::with_capacity(data.len() / 2 / n); n];
                     for f in data.chunks_exact(n * 2) {
                         ch.iter_mut().zip(f.as_chunks::<2>().0).for_each(|(c, v)| c.push(i16::from_le_bytes(*v) as f32 / 32768.0));
                     }
+                    out.add(self.rate, &ch);
                 }
                 Ok(_) => {}
                 Err(Error::NeedMore | Error::Eof) => return,
@@ -58,22 +55,26 @@ pub fn is(head: &[u8]) -> bool {
     head.starts_with(&[0x0B, 0x77]) && parse_sync_frame(head).is_some()
 }
 
+/// Where the first whole piece begins: the next one has to follow right behind it.
+pub fn find(b: &[u8]) -> Option<usize> {
+    (0..b.len().saturating_sub(8)).find(|i| parse_sync_frame(&b[*i..]).is_some_and(|f| f.len > 0 && b.get(i + f.len..).is_some_and(|n| parse_sync_frame(n).is_some())))
+}
+
 /// A file with nothing but this sound.
 pub fn open(b: &[u8], p: &Progress) -> Opened {
     let mut d = Ac3::new(b).ok_or("This AC3 file cannot be read; it may be damaged.")?;
-    let mut ch = vec![];
+    let mut pile = Pile::new(0);
     for (i, part) in b.chunks(1 << 16).enumerate() {
         if p.cancel.load(Relaxed) {
             return Err(String::new());
         }
         p.done.store(((i << 16) as f64 / b.len() as f64 * 999.0) as u32, Relaxed);
-        d.give(part, &mut ch);
+        d.give(part, &mut pile);
     }
-    d.end(&mut ch);
-    if ch.first().is_none_or(Vec::is_empty) {
-        return Err("No sound could be read from this file. It may be damaged.".into());
-    }
-    Ok((Sound::new(d.rate, ch), (d.damaged > 0).then(|| format!("{} damaged pieces were left out.", d.damaged))))
+    d.end(&mut pile);
+    let changed = pile.changed;
+    let s = pile.done().ok_or("No sound could be read from this file. It may be damaged.")?;
+    Ok((s, remark(false, d.damaged, changed)))
 }
 
 #[cfg(test)]

@@ -79,7 +79,7 @@ fn all_on_disk() -> bool {
 }
 
 /// Builds a channel piece by piece; a long one is never in memory as a whole.
-pub struct Maker { buf: Vec<f32>, peaks: Vec<(f32, f32)>, memory: Vec<f32>, counted: usize, file: Option<File>, written: usize }
+pub struct Maker { buf: Vec<f32>, peaks: Vec<(f32, f32)>, memory: Vec<f32>, counted: usize, file: Option<File>, written: usize, planned: usize }
 
 impl Maker {
     /// For about so many samples.
@@ -91,13 +91,10 @@ impl Maker {
         m
     }
     fn place(len: usize) -> Maker {
-        let mut m = Maker { buf: vec![], peaks: Vec::with_capacity(len / BLOCK + 1), memory: vec![], counted: 0, file: None, written: 0 };
+        let mut m = Maker { buf: vec![], peaks: Vec::with_capacity(len / BLOCK + 1), memory: vec![], counted: 0, file: None, written: 0, planned: len };
         if all_on_disk() || len > SMALL {
             if all_on_disk() || HELD.load(Relaxed) + len > MOST {
-                m.file = crate::settings::folder().map(|f| f.join("undo")).filter(|f| {
-                    let _ = std::fs::create_dir_all(f);
-                    crate::system::free(f).is_some_and(|free| free > FREE + len as u64 * 4)
-                }).and_then(|f| crate::past::passing(&f).ok());
+                m.file = Maker::room(len);
             }
             if m.file.is_none() {
                 m.counted = len;
@@ -106,23 +103,67 @@ impl Maker {
         }
         m
     }
+    /// A file for so many samples, if the disk has the room.
+    fn room(len: usize) -> Option<File> {
+        crate::settings::folder().map(|f| f.join("undo")).filter(|f| {
+            let _ = std::fs::create_dir_all(f);
+            crate::system::free(f).is_some_and(|free| free > FREE + len as u64 * 4)
+        }).and_then(|f| crate::past::passing(&f).ok())
+    }
+    /// It becomes longer than was said, as films do, which do not tell their length: counts it, and goes to the disk when it is too much.
+    fn longer(&mut self, len: usize) {
+        if self.file.is_some() {
+            if len > self.planned {
+                self.planned = len + SMALL;
+                if Maker::room(SMALL).is_none() {
+                    self.back(0);
+                }
+            }
+        } else if len > self.counted.max(self.planned).max(SMALL) {
+            self.planned = len + SMALL.max(len / 4);
+            HELD.fetch_add(self.planned - self.counted, Relaxed);
+            self.counted = self.planned;
+            if HELD.load(Relaxed) > MOST && let Some(f) = Maker::room(self.planned) {
+                let d = std::mem::take(&mut self.memory);
+                self.file = Some(f);
+                if self.write(&d) {
+                    HELD.fetch_sub(std::mem::take(&mut self.counted), Relaxed);
+                } else {
+                    (self.file, self.memory, self.written) = (None, d, 0);
+                }
+            }
+            if self.file.is_none() {
+                self.memory.reserve_exact(self.planned - self.memory.len());
+            }
+        }
+    }
+    fn write(&mut self, d: &[f32]) -> bool {
+        let bytes = unsafe { std::slice::from_raw_parts(d.as_ptr().cast::<u8>(), d.len() * 4) };
+        let good = self.file.as_mut().is_some_and(|f| f.write_all(bytes).is_ok());
+        self.written += if good { d.len() } else { 0 };
+        good
+    }
+    /// From the disk to memory, with room for so many more.
+    fn back(&mut self, more: usize) {
+        let mut f = self.file.take().unwrap();
+        self.memory.reserve(self.written + more);
+        if let Err(e) = crate::past::load(&mut f, self.written, &mut self.memory) {
+            // Ends the job with a message, and the sound stays as it was.
+            panic!("the disk gives nothing back: {e}");
+        }
+        self.written = 0;
+        self.counted = self.memory.len() + more;
+        HELD.fetch_add(self.counted, Relaxed);
+    }
     fn flush(&mut self, d: &[f32]) {
         self.peaks.extend(d.chunks(BLOCK).map(low_high));
-        if let Some(f) = &mut self.file {
-            let bytes = unsafe { std::slice::from_raw_parts(d.as_ptr().cast::<u8>(), d.len() * 4) };
-            if f.write_all(bytes).is_ok() {
-                self.written += d.len();
+        self.longer(self.memory.len() + self.written + d.len());
+        if self.file.is_some() {
+            if self.write(d) {
                 return;
             }
             // The disk does not take it: then all of it goes back to memory.
-            let mut f = self.file.take().unwrap();
-            self.memory.reserve(self.written + d.len());
-            if let Err(e) = crate::past::load(&mut f, self.written, &mut self.memory) {
-                // Ends the job with a message, and the sound stays as it was.
-                panic!("the disk gives nothing back: {e}");
-            }
-            self.counted = self.memory.len();
-            HELD.fetch_add(self.counted, Relaxed);
+            self.back(d.len());
         }
         self.memory.extend_from_slice(d);
     }
@@ -189,6 +230,10 @@ impl Maker {
             }
         }
         let n = std::mem::take(&mut self.counted);
+        // Room taken in advance while the length was not known.
+        if self.memory.capacity() > self.memory.len() + self.memory.len() / 4 {
+            self.memory.shrink_to_fit();
+        }
         Channel::ready(Arc::new(Samples(Place::Memory(std::mem::take(&mut self.memory), n))), peaks)
     }
     /// From samples that are in memory already.
@@ -236,6 +281,21 @@ mod tests {
         let d = std::env::temp_dir().join(format!("sonus-big-{}", std::process::id()));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing stays behind");
         let _ = std::fs::remove_dir(d);
+    }
+
+    /// Nobody said how long it would be: it still goes to the disk in time.
+    #[test]
+    fn longer_than_expected() {
+        let n = MOST + SMALL;
+        let v = |i: usize| (i % 1000) as f32;
+        // On a disk that is nearly full it has to stay in memory.
+        let room = Maker::room(n).is_some();
+        let mut m = Maker::new(0);
+        m.add_each((0..n).map(v));
+        assert_eq!(m.file.is_some(), room);
+        assert!(!room || m.memory.capacity() == 0 && m.counted == 0);
+        let c = m.done();
+        assert!(c.data.len() == n && c.data.on_disk() == room && c.data.iter().enumerate().step_by(101).all(|(i, s)| *s == v(i)));
     }
 
     /// A recording of 90 minutes through cutting, undoing and effects, with the time for each. Needs 15 GB of disk beside the

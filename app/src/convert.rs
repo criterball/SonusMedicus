@@ -25,6 +25,17 @@ pub struct Convert { pub list: Vec<Item>, pub note: String }
 
 pub enum Want { Nothing, Files, AddFolder, Folder, Beside, Go, Close }
 
+/// Programs written in TypeScript have the same endings as films from television and camcorders.
+fn program_text(p: &Path) -> bool {
+    use std::io::Read;
+    if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ts") || x.eq_ignore_ascii_case("mts")) {
+        return false;
+    }
+    let mut head = vec![];
+    let _ = std::fs::File::open(p).and_then(|f| f.take(2048).read_to_end(&mut head));
+    crate::film::shape(&head).is_none()
+}
+
 /// Files as they are; of folders every sound file in them and below.
 fn all(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     fn into(d: &Path, out: &mut Vec<PathBuf>, deep: usize) {
@@ -36,7 +47,7 @@ fn all(paths: Vec<PathBuf>) -> Vec<PathBuf> {
             let p = e.path();
             if k.is_dir() && deep < 30 {
                 into(&p, out, deep + 1);
-            } else if k.is_file() && p.extension().is_some_and(|x| files::READS.contains(&x.to_string_lossy().to_lowercase().as_str())) {
+            } else if k.is_file() && p.extension().is_some_and(|x| files::READS.contains(&x.to_string_lossy().to_lowercase().as_str())) && !program_text(&p) {
                 out.push(p);
             }
         }

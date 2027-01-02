@@ -5,7 +5,7 @@ Free software, GNU GPL version 3 or later. Written in Rust. For Windows 10 and 1
 
 ![The window with a made-up song](docs/screenshots/simple.png)
 
-> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.9.1), shared as it
+> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.9.2), shared as it
 > is, without any warranty and without support. Keep a backup of every recording and file that matters to you, and work on copies.
 > Mind your ears and your speakers: start quietly.
 
@@ -33,7 +33,8 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
   device. **Playing and recording on a Mac, and Macs with Apple processors, have not been tested yet.**
 
 ## What works
-- **Open** MP3, WAV, M4A (AAC, ALAC), AAC, FLAC, OGG, OPUS, AIFF, CAF, and the sound of MP4, MKV and WebM films. Old kinds too: AU,
+- **Open** MP3, WAV, M4A (AAC, ALAC), AAC, FLAC, OGG, OPUS, AIFF, CAF, and the sound of films: MP4, MKV, WebM, DVDs (VOB), MPG,
+  television recordings (TS) and camcorders (M2TS, MTS); not DTS, and nothing that is copy protected. Old kinds too: AU,
   AC3, VOC (Sound Blaster), 8SVX (Amiga), 3GP and AMR (old mobile phones), and tracker music: MOD, XM, S3M, IT. On Windows also WMA and
   whatever else Windows can read. A file nobody knows can be opened as raw samples, with a best guess of how to read it.
 - **Save** as MP3, WAV, FLAC, M4A, OGG, OPUS and AIFF, each with its options: quality, fineness, sample rate,
