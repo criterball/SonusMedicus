@@ -1,6 +1,7 @@
 //! Recording from one or several sources at once: microphones and line in, everything the computer plays, single programs.
 //! Every source shows how loud it is right now, so that the right one is easy to find.
 
+use crate::big::Maker;
 use crate::kept::{self, Keeper, Kept};
 use crate::rising::Rising;
 use crate::live::{Live, Options, Track};
@@ -30,6 +31,43 @@ const PART: usize = 1 << 16;
 
 /// Sound that comes after a break, until it flows steadily again.
 struct Crowd { since: Instant, steady: Instant, frames: usize, data: Vec<f32> }
+
+/// The time, without the hours the computer slept: a recording rests meanwhile. On Linux and macOS the usual clock is like that
+/// already; the one of Windows goes on.
+fn awake_now() -> Instant {
+    #[cfg(windows)]
+    {
+        static FIRST: std::sync::OnceLock<(Instant, u64)> = std::sync::OnceLock::new();
+        let t = || unsafe { windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise() };
+        let f = FIRST.get_or_init(|| (Instant::now(), t()));
+        f.0 + Duration::from_nanos(t().saturating_sub(f.1) * 100)
+    }
+    #[cfg(not(windows))]
+    Instant::now()
+}
+
+/// How long the computer has slept, in seconds, counted from any fixed moment.
+fn slept() -> f64 {
+    #[cfg(windows)]
+    {
+        static FIRST: std::sync::OnceLock<(Instant, Instant)> = std::sync::OnceLock::new();
+        let f = FIRST.get_or_init(|| (Instant::now(), awake_now()));
+        f.0.elapsed().as_secs_f64() - awake_now().saturating_duration_since(f.1).as_secs_f64()
+    }
+    #[cfg(unix)]
+    {
+        let read = |id| {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(id, &mut t) };
+            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+        };
+        #[cfg(target_os = "macos")]
+        let (all, awake) = (libc::CLOCK_MONOTONIC, libc::CLOCK_UPTIME_RAW);
+        #[cfg(not(target_os = "macos"))]
+        let (all, awake) = (libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC);
+        read(all) - read(awake)
+    }
+}
 
 struct Store {
     n: usize,
@@ -195,29 +233,31 @@ impl Taken {
     pub fn track(self, copy: Option<&mut Kept>) -> Result<Track, String> {
         let Taken { name, store: mut st, len, gain, mic, room } = self;
         st.settle(false);
-        let mut ch: Vec<Vec<f32>> = vec![vec![]; st.n];
-        for c in &mut ch {
-            c.try_reserve_exact(len.max(st.len)).map_err(|_| kept::TOO_LONG)?;
-        }
-        if st.gone > 0 {
-            let copy = copy.ok_or_else(|| kept::lost("The safety copy is missing."))?;
-            copy.load(st.gone, st.rate, &mut ch).map_err(|e| kept::lost(&e))?;
-        }
-        while let Some(p) = st.parts.pop_front() {
-            ch.iter_mut().enumerate().for_each(|(c, to)| to.extend(p.iter().skip(c).step_by(st.n)));
-        }
-        ch.iter_mut().for_each(|c| c.resize(len, 0.0));
+        let mut ch: Vec<Maker> = (0..st.n).map(|_| Maker::new(len)).collect();
         // Softly over the place of a pause.
         let soft = st.rate as usize / 200;
-        for j in st.joins.iter().filter(|j| **j >= soft && **j + soft <= len) {
-            for c in &mut ch {
-                for i in 0..soft {
-                    c[j + i] *= i as f32 / soft as f32;
-                    c[j - 1 - i] *= i as f32 / soft as f32;
+        let joins: Vec<usize> = st.joins.iter().copied().filter(|j| *j >= soft && *j + soft <= len).collect();
+        let put = |c: &mut Maker, p: &mut [f32]| {
+            let at = c.len();
+            let n = (len - at).min(p.len());
+            let p = &mut p[..n];
+            for j in &joins {
+                for i in (j - soft).max(at)..(j + soft).min(at + p.len()) {
+                    p[i - at] *= if i >= *j { i - j } else { j - 1 - i } as f32 / soft as f32;
                 }
             }
+            c.add(p);
+        };
+        if st.gone > 0 {
+            let copy = copy.ok_or_else(|| kept::lost("The safety copy is missing."))?;
+            copy.load(st.gone, st.rate, st.n, |p| ch.iter_mut().zip(p).for_each(|(c, p)| put(c, &mut p.clone()))).map_err(|e| kept::lost(&e))?;
         }
-        Ok(Track { name, sound: Sound::new(st.rate, ch), gain, mic, room })
+        while let Some(p) = st.parts.pop_front() {
+            ch.iter_mut().enumerate().for_each(|(c, to)| put(to, &mut p.iter().skip(c).step_by(st.n).copied().collect::<Vec<f32>>()));
+        }
+        ch.iter_mut().for_each(|c| c.silence(len.saturating_sub(c.len())));
+        let sound = Sound { ch: ch.into_iter().map(Maker::done).collect(), ..Sound::new(st.rate, vec![]) };
+        Ok(Track { name, sound, gain, mic, room })
     }
 }
 
@@ -231,12 +271,12 @@ struct Recent { f: VecDeque<[f32; 2]>, count: u64, last: Option<Instant> }
 impl Recent {
     /// Windows sends nothing while nothing plays: then silence goes in, so that the time stays right.
     fn rest(&mut self, rate: u32, most: usize) {
-        let gone = self.last.map_or(0.0, |l| l.elapsed().as_secs_f64());
+        let gone = self.last.map_or(0.0, |l| awake_now().saturating_duration_since(l).as_secs_f64());
         if gone > 0.1 && rate > 0 {
             let n = ((gone * rate as f64) as usize).min(most);
             self.f.extend(std::iter::repeat_n([0.0; 2], n));
             self.count += n as u64;
-            self.last = Some(Instant::now());
+            self.last = Some(awake_now());
         }
     }
 }
@@ -247,7 +287,7 @@ struct Clock { start: Option<Instant>, paused: Option<Instant>, rested: Duration
 
 impl Clock {
     fn seconds(&self) -> f64 {
-        let now = self.ended.or(self.paused).unwrap_or_else(Instant::now);
+        let now = self.ended.or(self.paused).unwrap_or_else(awake_now);
         self.start.map_or(0.0, |s| now.saturating_duration_since(s).saturating_sub(self.rested).as_secs_f64())
     }
 }
@@ -286,7 +326,7 @@ impl Feeder {
     }
     pub fn give(&self, data: Vec<f32>) {
         self.tap.to_ears(&data, self.n);
-        let _ = self.to.send((data, Instant::now()));
+        let _ = self.to.send((data, awake_now()));
     }
 }
 
@@ -294,7 +334,7 @@ impl Tap {
     #[cfg(test)]
     pub fn push(&self, data: &[f32], n: usize) {
         self.to_ears(data, n);
-        self.push_at(data, n, Instant::now());
+        self.push_at(data, n, awake_now());
     }
     fn to_ears(&self, data: &[f32], n: usize) {
         if let Ok(e) = self.ears.try_lock() && let Some(e) = e.as_ref() && let Ok(mut q) = e.try_lock() {
@@ -304,7 +344,7 @@ impl Tap {
         }
     }
     /// `at`: when it came from the device.
-    fn push_at(&self, data: &[f32], n: usize, at: Instant) {
+    pub fn push_at(&self, data: &[f32], n: usize, at: Instant) {
         let top = data.iter().fold(0f32, |m, v| m.max(v.abs()));
         self.top.fetch_max(top.to_bits(), Relaxed);
         if let Ok(mut r) = self.recent.lock() {
@@ -314,7 +354,7 @@ impl Tap {
             let more = r.f.len().saturating_sub(most);
             r.f.drain(..more);
             r.count += (data.len() / n) as u64;
-            r.last = Some(Instant::now());
+            r.last = Some(awake_now());
         }
         let Ok(mut s) = self.store.lock() else { return };
         if self.hold.load(Relaxed) {
@@ -336,9 +376,9 @@ impl Tap {
         if self.hold.load(Relaxed) {
             return;
         }
-        if let Some(s) = s.as_mut() && s.last.elapsed().as_secs() >= 5 {
+        if let Some(s) = s.as_mut() && awake_now().saturating_duration_since(s.last).as_secs() >= 5 {
             s.settle(true);
-            let due = (s.due(Instant::now()) - s.lag - 2.0 * s.rate as f64).max(0.0) as usize;
+            let due = (s.due(awake_now()) - s.lag - 2.0 * s.rate as f64).max(0.0) as usize;
             s.silence(due.saturating_sub(s.len));
         }
     }
@@ -354,7 +394,7 @@ impl Tap {
         }
     }
     fn note(&self, what: &str) {
-        let at = self.store.lock().unwrap().as_ref().map(|s| s.start.elapsed().as_secs_f64());
+        let at = self.store.lock().unwrap().as_ref().map(|s| awake_now().saturating_duration_since(s.start).as_secs_f64());
         let mut l = self.log.lock().unwrap();
         if let Some(at) = at && l.len() < 1000 {
             l.push((at, what.into()));
@@ -383,7 +423,7 @@ impl Tap {
         r.rest(rate, self.most.load(Relaxed).max(RECENT));
         let n = (rate as f64 * before) as usize;
         let have = n.min(r.f.len());
-        let now = Instant::now();
+        let now = awake_now();
         let mut s = Store::new(rate, channels, now - Duration::from_secs_f64(before));
         s.last = now;
         s.silence(n - have);
@@ -422,7 +462,7 @@ impl Tap {
         let mut s = self.store.lock().unwrap();
         if let Some(s) = s.as_mut() {
             s.start += rested;
-            s.last = Instant::now();
+            s.last = awake_now();
         }
         self.hold.store(false, Relaxed);
     }
@@ -868,7 +908,7 @@ impl Recorder {
         let d = crate::sound::demo(75.0);
         r.list[0].rising.more(&d.ch[0].data.iter().zip(d.ch[1].data.iter()).flat_map(|(a, b)| [*a, *b]).collect::<Vec<f32>>(), 2, d.rate);
         r.list[3].rising.more(&d.ch[0].data.iter().enumerate().map(|(i, v)| if i / 90000 % 3 == 1 { v * 0.8 } else { 0.0 }).collect::<Vec<f32>>(), 1, d.rate);
-        let start = Instant::now() - Duration::from_secs_f64(75.0);
+        let start = awake_now() - Duration::from_secs_f64(75.0);
         r.since = Some(start);
         *r.clock.lock().unwrap() = Clock { start: Some(start), ended: None, ..Clock::default() };
         r.marks = vec![12.0, 41.5];
@@ -961,12 +1001,12 @@ impl Recorder {
             self.loud = l.max(self.loud * from_db(-20.0 * dt));
             self.look(o, dt);
         }
-        if self.checking.is_some_and(|t| t.elapsed().as_secs_f32() > CHECK) {
+        if self.checking.is_some_and(|t| awake_now().saturating_duration_since(t).as_secs_f32() > CHECK) {
             self.checking = None;
             self.found = self.list.iter_mut().filter(|s| s.chosen).map(suggest).collect::<Vec<_>>().join(" ");
             self.set_gate(o);
         }
-        if self.learning.is_some_and(|t| t.elapsed().as_secs_f32() > ROOM) {
+        if self.learning.is_some_and(|t| awake_now().saturating_duration_since(t).as_secs_f32() > ROOM) {
             self.learning = None;
             self.found = self.list.iter_mut().filter(|s| s.chosen).map(room).collect::<Vec<_>>().join(" ");
             if self.list.iter().any(|s| s.chosen && s.room.is_some()) {
@@ -976,13 +1016,13 @@ impl Recorder {
                 self.set_gate(o);
             }
         }
-        if self.finding.is_some_and(|t| t.elapsed().as_secs_f32() > 5.0) {
+        if self.finding.is_some_and(|t| awake_now().saturating_duration_since(t).as_secs_f32() > 5.0) {
             self.finding = None;
             self.pick();
         }
     }
     pub fn find(&mut self) {
-        self.finding = Some(Instant::now());
+        self.finding = Some(awake_now());
         self.found.clear();
         for s in &mut self.list {
             (s.best, s.least) = (0.0, 1.0);
@@ -999,7 +1039,7 @@ impl Recorder {
     pub fn check(&mut self) {
         self.find();
         self.finding = None;
-        self.checking = Some(Instant::now());
+        self.checking = Some(awake_now());
     }
     /// Takes the most exact source that was heard: a program before the whole computer, that before a microphone.
     fn pick(&mut self) {
@@ -1017,7 +1057,7 @@ impl Recorder {
         };
     }
     pub fn start(&mut self, o: &Options) {
-        let now = Instant::now();
+        let now = awake_now();
         // As much as there is, if the window has not been open that long.
         let have = self.list.iter().filter(|s| s.chosen).map(|s| {
             let mut r = s.tap.recent.lock().unwrap();
@@ -1072,7 +1112,7 @@ impl Recorder {
     pub fn begin(&mut self) {
         let mut c = self.clock.lock().unwrap();
         if self.since.is_some() && c.start.is_none() {
-            let now = Instant::now();
+            let now = awake_now();
             self.list.iter().filter(|s| s.chosen).for_each(|s| s.tap.open(s.rate, s.channels));
             (c.start, c.heard) = (Some(now), Some(now));
         }
@@ -1092,13 +1132,13 @@ impl Recorder {
         let taps = self.list.iter().filter(|s| s.chosen).map(|s| &s.tap);
         match c.paused.take() {
             Some(t) => {
-                let rest = t.elapsed();
+                let rest = awake_now().saturating_duration_since(t);
                 c.rested += rest;
                 c.heard = c.heard.map(|h| h + rest);
                 taps.for_each(|t| t.go_on(rest));
             }
             None => {
-                c.paused = Some(Instant::now());
+                c.paused = Some(awake_now());
                 taps.for_each(|t| t.pause());
             }
         }
@@ -1318,7 +1358,7 @@ fn by_itself(mut list: Vec<Heard>, clock: &Mutex<Clock>, off: &AtomicBool, o: &O
                 }
             }
         }
-        let now = Instant::now();
+        let now = awake_now();
         let mut c = clock.lock().unwrap();
         if off.load(Relaxed) {
             return;
@@ -1358,23 +1398,29 @@ pub fn mix(list: &[(String, Sound)]) -> Option<Sound> {
     let rate = list.iter().map(|s| s.1.rate).max()?;
     let all: Vec<Sound> = list.iter().map(|s| s.1.at_rate(rate)).collect();
     let (len, n) = (all.iter().map(Sound::len).max()?, all.iter().map(|s| s.ch.len()).max()?);
-    let mut ch = vec![vec![0.0f32; len]; n];
-    for s in &all {
-        for (c, to) in ch.iter_mut().enumerate() {
-            to.iter_mut().zip(s.ch[c.min(s.ch.len() - 1)].data.iter()).for_each(|(a, b)| *a += b);
+    // Piece by piece, so that the memory need not hold all of it.
+    let piece = |c: usize, from: usize| {
+        let mut to = vec![0.0f32; PART.min(len - from)];
+        for s in &all {
+            let d = &s.ch[c.min(s.ch.len() - 1)].data;
+            to.iter_mut().zip(&d[from.min(d.len())..]).for_each(|(a, b)| *a += b);
         }
-    }
-    let top = ch.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
-    if top > 1.0 {
-        ch.iter_mut().flatten().for_each(|v| *v /= top);
-    }
-    Some(Sound::new(rate, ch))
+        to
+    };
+    let pieces = || (0..len).step_by(PART);
+    let top = (0..n).flat_map(|c| pieces().map(move |a| (c, a))).map(|(c, a)| piece(c, a).iter().fold(0f32, |m, v| m.max(v.abs()))).fold(1f32, f32::max);
+    let ch = (0..n).map(|c| {
+        let mut m = Maker::new(len);
+        pieces().for_each(|a| m.add(&piece(c, a).iter().map(|v| v / top).collect::<Vec<f32>>()));
+        m.done()
+    }).collect();
+    Some(Sound { ch, ..Sound::new(rate, vec![]) })
 }
 
 /// The sound of single programs (Windows 10 version 2004 and later).
 #[cfg(windows)]
 mod win {
-    use super::{Feeder, Tap};
+    use super::{awake_now, Feeder, Tap};
     use std::mem::ManuallyDrop;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::{mpsc, Arc, Mutex};
@@ -1457,9 +1503,9 @@ mod win {
                 let mut now = vec![];
                 let mut last: Option<Instant> = None;
                 while !stop.load(Relaxed) {
-                    if last.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                    if last.is_none_or(|t| awake_now().saturating_duration_since(t) > Duration::from_secs(1)) {
                         now = unsafe { sessions() }.unwrap_or_default();
-                        last = Some(Instant::now());
+                        last = Some(awake_now());
                     }
                     let mut heard: Heard = vec![];
                     for (pid, name, m) in &now {

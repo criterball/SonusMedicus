@@ -5,7 +5,7 @@ Free software, GNU GPL version 3 or later. Written in Rust. For Windows 10 and 1
 
 ![The window with a made-up song](docs/screenshots/simple.png)
 
-> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.8.3), shared as it
+> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.8.5), shared as it
 > is, without any warranty and without support. Keep a backup of every recording and file that matters to you, and work on copies.
 > Mind your ears and your speakers: start quietly.
 
@@ -34,7 +34,7 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 
 ## What works
 - **Open** MP3, WAV, M4A (AAC, ALAC), AAC, FLAC, OGG, OPUS, AIFF, CAF, and the sound of MP4, MKV and WebM films. Old kinds too: AU,
-  VOC (Sound Blaster), 8SVX (Amiga), 3GP and AMR (old mobile phones), and tracker music: MOD, XM, S3M, IT. On Windows also WMA and
+  AC3, VOC (Sound Blaster), 8SVX (Amiga), 3GP and AMR (old mobile phones), and tracker music: MOD, XM, S3M, IT. On Windows also WMA and
   whatever else Windows can read. A file nobody knows can be opened as raw samples, with a best guess of how to read it.
 - **Save** as MP3, WAV, FLAC, M4A, OGG, OPUS and AIFF, each with its options: quality, fineness, sample rate,
   channels and more. The usual options are good; a beginner need not touch them.
@@ -86,14 +86,14 @@ Tests with real sound devices on Linux and macOS, and a few more kinds of files.
 - While you record, a safety copy is written into `SonusMedicusData/recordings` once a second. It goes away when you save the
   recording or close it without saving. If the program or the computer fails, the next start offers it. It needs about 23 MB on
   the disk for each minute and source. While you record, no more than about 600 MB stay in memory, however long it takes; the Record
-  window says how long the disk will last. After Stop the whole sound is opened in memory again.
+  window says how long the disk will last. Very long sounds stay on the disk after Stop, too.
 - Windows may warn about an unknown publisher, because the program is not signed.
 
 ## macOS
 
 - For Apple and Intel processors, macOS 11 or newer. Recording what the computer plays needs macOS 14.6; recording one single program
   works only on Windows and Linux.
-- Drag the folder SonusMedicus out of the disk image to a place of your own. The app is not signed by Apple, so the first start is
+- Open the disk image and drag SonusMedicus onto the Applications folder in it (or to a place of your own). The app is not signed by Apple, so the first start is
   refused: open System Settings, Privacy & Security, and choose "Open Anyway".
 - Settings, recordings and AI models lie in `SonusMedicusData` beside the app. If the app is in the Applications folder, they lie in
   `Library/Application Support/SonusMedicus` of your user folder.
@@ -117,7 +117,7 @@ With a current Rust (made with 1.98): `cargo build --release` in `app`. `scripts
 The AI tools use DeepFilterNet 3 by Hendrik Schröter and others (MIT or Apache 2.0) and Hybrid Transformer Demucs by Meta (MIT), in the
 ONNX form by StemSplitio; they are downloaded from there and are not part of this program. They run with rten (MIT or Apache 2.0).
 Made with Claude (Anthropic). Letters: Inter, Atkinson Hyperlegible, JetBrains Mono (SIL Open Font License). Icons: Tabler Icons (MIT).
-MP3 files are made by LAME (LGPL), OGG by vorbis-enc, OPUS by opus-pure; amr-nb and amr-wb read phone speech, xmrs and xmrsplayer tracker music. All libraries with their licences: `app/licences/THIRD-PARTY.txt`.
+MP3 files are made by LAME (LGPL), OGG by vorbis-enc, OPUS by opus-pure; amr-nb and amr-wb read phone speech, oxideav-ac3 Dolby Digital. Tracker music is played by the player of SonusCodicus, a sister program. All libraries with their licences: `app/licences/THIRD-PARTY.txt`.
 
 ## Licence
 GPL-3.0-or-later, see `LICENSE`.

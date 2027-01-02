@@ -1,8 +1,10 @@
 //! A sound editor: easy for beginners, complete for experts.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ac3;
 mod ai;
 mod app;
+mod big;
 mod convert;
 mod dialogs;
 mod effects;
@@ -28,6 +30,7 @@ mod shot;
 mod softraster;
 mod sound;
 mod theme;
+mod tunes;
 mod toolbar;
 mod widgets;
 

@@ -1,6 +1,7 @@
 //! What can be undone. Of every step only what it changed is kept: a small cut in a long recording costs next to nothing.
 //! When it becomes much all the same, the oldest steps move from memory to the disk until the program ends.
 
+use crate::big::{Maker, Samples, FREE};
 use crate::sound::{Channel, Sound};
 use crate::tags::Tags;
 use std::fs::File;
@@ -12,14 +13,12 @@ use std::sync::{Arc, Mutex};
 
 /// So many samples of all steps together stay in memory: 600 MB.
 const MOST: usize = 150_000_000;
-/// The disk is never filled further than this: recordings need the room more.
-const FREE: u64 = 5_000_000_000;
 
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
 enum Place {
     /// The third is what was counted for it.
-    Here(Arc<Vec<f32>>, Range<usize>, usize),
+    Here(Arc<Samples>, Range<usize>, usize),
     /// The file vanishes by itself when it is closed, even if the program crashes.
     Disk(File, usize),
 }
@@ -32,12 +31,14 @@ impl Drop for Place {
 }
 
 /// One channel as it was: `before` samples like now, then `own`, then `after` samples like now.
+#[derive(Clone)]
 struct Change {
     before: usize,
     after: usize,
     own: Arc<Mutex<Place>>,
 }
 
+#[derive(Clone)]
 pub struct Step {
     pub what: String,
     pub select: Range<usize>,
@@ -57,14 +58,15 @@ impl Step {
         let ch = old.ch.iter().enumerate().map(|(i, c)| {
             let (d, n) = (&c.data, now.ch.get(i).map_or(&[][..], |c| &c.data[..]));
             if now.ch.get(i).is_some_and(|n| Arc::ptr_eq(&n.data, d)) {
-                return Change { before: d.len(), after: 0, own: Arc::new(Mutex::new(Place::Here(Arc::default(), 0..0, 0))) };
+                return Change { before: d.len(), after: 0, own: Arc::new(Mutex::new(Place::Here(Channel::new(vec![]).data, 0..0, 0))) };
             }
             let before = d.iter().zip(n).take_while(|(a, b)| same(a, b)).count();
             let after = d[before..].iter().rev().zip(n[before..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
             let r = before..d.len() - after;
             // Nearly all of it: the old samples themselves, without a copy.
-            let (data, r) = if r.len() > d.len() / 2 { (d.clone(), r) } else { (Arc::new(d[r.clone()].to_vec()), 0..r.len()) };
-            let n = data.len();
+            let (data, r) = if r.len() > d.len() / 2 { (d.clone(), r) } else { ({ let mut m = Maker::new(r.len()); m.add(&d[r.clone()]); m.done().data }, 0..r.len()) };
+            // What lies on the disk costs nothing here.
+            let n = if data.on_disk() { 0 } else { data.len() };
             HELD.fetch_add(n, Relaxed);
             Change { before, after, own: Arc::new(Mutex::new(Place::Here(data, r, n))) }
         }).collect();
@@ -82,34 +84,37 @@ impl Step {
             if let Place::Here(d, r, _) = &*own && *r == (0..d.len()) && c.before + c.after == 0 {
                 return Ok(Channel::shared(d.clone()));
             }
-            let mut all = Vec::with_capacity(c.before + len + c.after);
-            all.extend_from_slice(&n[..c.before]);
+            let mut all = Maker::new(c.before + len + c.after);
+            all.add(&n[..c.before]);
             match &mut *own {
-                Place::Here(d, r, _) => all.extend_from_slice(&d[r.clone()]),
-                Place::Disk(f, n) => load(f, *n, &mut all).map_err(|e| format!("This step could not be read back from the disk: {e}"))?,
+                Place::Here(d, r, _) => all.add(&d[r.clone()]),
+                Place::Disk(f, n) => each(f, *n, |p| all.add(p)).map_err(|e| format!("This step could not be read back from the disk: {e}"))?,
             }
-            all.extend_from_slice(&n[n.len() - c.after..]);
-            Ok(Channel::new(all))
+            all.add(&n[n.len() - c.after..]);
+            Ok(all.done())
         }).collect::<Result<_, String>>()?;
         Ok(Sound { rate: self.rate, ch, tags: self.tags.clone(), marks: self.marks.clone() })
     }
 }
 
-fn load(f: &mut File, n: usize, to: &mut Vec<f32>) -> std::io::Result<()> {
+pub fn load(f: &mut File, n: usize, to: &mut Vec<f32>) -> std::io::Result<()> {
+    each(f, n, |p| to.extend_from_slice(p))
+}
+fn each(f: &mut File, n: usize, mut to: impl FnMut(&[f32])) -> std::io::Result<()> {
     f.seek(SeekFrom::Start(0))?;
     let mut b = vec![0u8; 1 << 20];
     let mut left = n * 4;
     while left > 0 {
         let k = left.min(b.len());
         f.read_exact(&mut b[..k])?;
-        to.extend(b[..k].as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)));
+        to(&b[..k].as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect::<Vec<f32>>());
         left -= k;
     }
     Ok(())
 }
 
 /// A file that nobody finds later.
-fn passing(folder: &Path) -> std::io::Result<File> {
+pub fn passing(folder: &Path) -> std::io::Result<File> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     std::fs::create_dir_all(folder)?;
     let p = folder.join(format!("{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)));
@@ -199,6 +204,9 @@ mod tests {
         let a = crate::sound::demo(4.0);
         let b = a.shaped(0..a.len(), |v, _| v * 0.5);
         let s = Step::new("x", 0..0, &a, &b);
+        if std::env::var_os("SE_DISK").is_some() {
+            return; // Everything is there from the start.
+        }
         // A full disk is left alone.
         tidy_above([&s].into_iter(), Some(d.clone()), 0, u64::MAX / 2).unwrap().join().unwrap();
         assert_eq!(kept(&s), a.len() * 2);

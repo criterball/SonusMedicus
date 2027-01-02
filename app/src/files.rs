@@ -1,7 +1,8 @@
 //! Opening and saving sound files, in the background, with progress.
 
 use crate::old;
-use crate::sound::Sound;
+use crate::big::Maker;
+use crate::sound::{Channel, Sound};
 use crate::tags::Tags;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -15,7 +16,7 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
 pub const READS: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus", "aiff", "aif", "aifc", "mp4", "mp2", "mp1", "caf", "mka", "mkv", "webm", "m4b", "m4r", "mov",
-    "au", "snd", "voc", "8svx", "iff", "svx", "3gp", "3g2", "3gpp", "amr", "awb", "mod", "xm", "s3m", "it", "wma", "asf", "wmv", "avi"];
+    "au", "snd", "voc", "8svx", "iff", "svx", "3gp", "3g2", "3gpp", "amr", "awb", "mod", "xm", "s3m", "it", "wma", "asf", "wmv", "avi", "ac3", "eac3", "ec3"];
 
 #[derive(Default)]
 pub struct Progress {
@@ -31,7 +32,9 @@ pub enum Done {
     Opened(Vec<(PathBuf, Sound)>, Vec<String>, Option<PathBuf>),
     Saved(PathBuf),
     /// The sound with this number was changed: what was done, the new sound, the changed stretch, a remark.
-    Changed(usize, &'static str, Sound, std::ops::Range<usize>, String),
+    Changed(usize, &'static str, Sound, std::ops::Range<usize>, String, crate::past::Step),
+    /// The same for cutting, pasting and undoing.
+    Edited(usize, Box<crate::app::Edited>),
     /// A piece for listening before anything is changed, and a remark.
     Trial(Sound, String),
     /// A cover picture was chosen.
@@ -147,6 +150,9 @@ pub fn open(path: &Path, p: &Progress) -> old::Opened {
     if len < 2 << 30 && let Some(read) = old::reader(&head, &end) {
         return read(&all(&mut file)?, p);
     }
+    if len < 2 << 30 && crate::ac3::is(&head) {
+        return crate::ac3::open(&all(&mut file)?, p);
+    }
     let e = match usual(path, p, head.starts_with(b"OggS")) {
         Err(e) if !e.is_empty() => e,
         r => return r,
@@ -213,13 +219,22 @@ fn usual(path: &Path, p: &Progress, ogg: bool) -> old::Opened {
     let params = track.codec_params.as_ref().and_then(|c| c.audio()).ok_or(UNKNOWN)?;
     let mut opus = if params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS { Opus::new(params) } else { None };
     let mut decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).ok();
-    if opus.is_none() && decoder.is_none() {
+    use symphonia::core::codecs::audio::well_known::{CODEC_ID_AC3, CODEC_ID_EAC3};
+    // Known only from its first piece.
+    let dolby = decoder.is_none() && [CODEC_ID_AC3, CODEC_ID_EAC3].contains(&params.codec);
+    let mut ac3: Option<crate::ac3::Ac3> = None;
+    if opus.is_none() && decoder.is_none() && !dolby {
         return Err("This kind of sound is not known here yet.".into());
     }
     // An Ogg file counts the warm-up as well; other files say nothing exact.
     let frames = track.num_frames.filter(|_| ogg).map(|n| (n as usize).saturating_sub(opus.as_ref().map_or(0, |o| o.skip)));
     let (mut ch, mut rate, mut damaged, mut early) = (Vec::<Vec<f32>>::new(), 0u32, 0usize, false);
     let mut piece: Vec<Vec<f32>> = vec![];
+    // The usual kinds: what belongs to the sound goes straight to its place.
+    let real = if opus.is_none() { File::open(path).ok().and_then(|mut f| old::real_part(&mut f)) } else { None };
+    let guess = track.num_frames.map_or(0, |n| n.min(1 << 34) as usize);
+    let mut long: Vec<Maker> = vec![];
+    let (mut skip, mut left) = (0, usize::MAX);
     let (mut tags, mut marks) = (Tags::default(), vec![]);
     tags.collect(format.metadata());
     loop {
@@ -241,6 +256,16 @@ fn usual(path: &Path, p: &Progress, ogg: bool) -> old::Opened {
             damaged += !o.decode(&packet.data, &mut ch) as usize;
             continue;
         }
+        if dolby {
+            if ac3.is_none() {
+                ac3 = crate::ac3::Ac3::new(&packet.data);
+            }
+            match &mut ac3 {
+                Some(d) => d.give(&packet.data, &mut ch),
+                None => damaged += 1,
+            }
+            continue;
+        }
         match decoder.as_mut().unwrap().decode(&packet) {
             Ok(b) => {
                 if b.frames() == 0 {
@@ -248,33 +273,46 @@ fn usual(path: &Path, p: &Progress, ogg: bool) -> old::Opened {
                 }
                 if rate == 0 {
                     rate = b.spec().rate();
-                    ch = vec![vec![]; b.num_planes()];
-                } else if rate != b.spec().rate() || ch.len() != b.num_planes() {
+                    // A file may claim any length: never reserve more than it could hold.
+                    long = (0..b.num_planes()).map(|_| Maker::new(guess.min(len as usize * 64))).collect();
+                    if let Some((from, len)) = real {
+                        (skip, left) = ((from * rate as f64).round() as usize, ((len * rate as f64) as usize).max(1));
+                    }
+                } else if rate != b.spec().rate() || long.len() != b.num_planes() {
                     early = true;
                     break;
                 }
                 b.copy_to_vecs_planar(&mut piece);
-                for (to, from) in ch.iter_mut().zip(&piece) {
-                    to.extend(from.iter().map(|v| if v.is_finite() { *v } else { 0.0 }));
+                for (to, from) in long.iter_mut().zip(&piece) {
+                    to.add_each(from.iter().skip(skip).take(left).map(|v| if v.is_finite() { *v } else { 0.0 }));
                 }
+                let k = skip.min(b.frames());
+                skip -= k;
+                left -= (b.frames() - k).min(left);
             }
             Err(Error::DecodeError(_) | Error::IoError(_)) => damaged += 1,
             Err(_) => { early = true; break }
         }
     }
+    if let Some(d) = &mut ac3 {
+        d.end(&mut ch);
+        rate = d.rate;
+        damaged += d.damaged;
+    }
     if let (Some(n), true) = (frames, opus.is_some()) {
         // What was only added to fill the last packet.
         ch.iter_mut().for_each(|c| c.truncate(n.max(1)));
     }
-    if rate == 0 || ch.is_empty() {
-        return Err("No sound could be read from this file. It may be damaged.".into());
-    }
-    if opus.is_none() && let Some((from, len)) = File::open(path).ok().and_then(|mut f| old::real_part(&mut f)) {
+    if let Some((from, len)) = real && ch.first().is_some_and(|c| !c.is_empty()) {
         let from = ((from * rate as f64).round() as usize).min(ch[0].len() - 1);
         for c in &mut ch {
             c.drain(..from);
             c.truncate(((len * rate as f64) as usize).max(1));
         }
+    }
+    let ch: Vec<Channel> = if long.is_empty() { Sound::new(rate, ch).ch } else { long.into_iter().map(Maker::done).collect() };
+    if rate == 0 || ch.first().is_none_or(|c| c.data.is_empty()) {
+        return Err("No sound could be read from this file. It may be damaged.".into());
     }
     let note = if early { Some("Only the first part of this file could be read; the rest is damaged or of another kind.".to_string()) }
         else if damaged > 0 { Some(format!("{damaged} damaged pieces were left out.")) } else { None };
@@ -284,12 +322,12 @@ fn usual(path: &Path, p: &Progress, ogg: bool) -> old::Opened {
         crate::tags::chapters(g, &mut marks);
     }
     let _ = File::open(path).and_then(|mut f| { let _ = tags.collect_chunks(&mut f, &mut marks); crate::tags::more_marks(&mut f, &mut marks) });
-    let len = ch[0].len();
+    let len = ch[0].data.len();
     let mut marks: Vec<usize> = marks.iter().map(|t| (t * rate as f64).round() as usize).filter(|m| *m < len).collect();
     marks.sort_unstable();
     // Some were found twice.
     marks.dedup_by(|a, b| a.abs_diff(*b) <= rate as usize / 1000);
-    Ok((Sound { tags: Arc::new(tags), marks: Arc::new(marks), ..Sound::new(rate, ch) }, note))
+    Ok((Sound { tags: Arc::new(tags), marks: Arc::new(marks), rate, ch }, note))
 }
 
 /// Opens several files, one after the other. One that cannot be opened does not stop the rest.

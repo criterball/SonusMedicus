@@ -3,6 +3,7 @@
 //! Of a long recording the older part lies only here: the memory holds no more than `MOST` samples.
 
 use crate::record::Tap;
+use crate::big::Maker;
 use crate::sound::Sound;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -14,8 +15,6 @@ use std::time::Duration;
 const HEAD: u64 = 44;
 /// So many samples of all sources together stay in memory: 600 MB, 26 minutes of one stereo source.
 const MOST: usize = 150_000_000;
-
-pub const TOO_LONG: &str = "This recording is too long for the free memory of the computer. It is still on the disk: close other programs and start this one again, then it is offered.";
 
 /// The sound could not be fetched back.
 pub fn lost(why: &str) -> String {
@@ -82,31 +81,30 @@ impl Kept {
     }
     pub fn read(&mut self) -> Result<Sound, String> {
         let (rate, n, len) = self.kind().ok_or("This recording is damaged.")?;
-        let mut ch: Vec<Vec<f32>> = vec![vec![]; n];
-        for c in &mut ch {
-            c.try_reserve_exact(len as usize).map_err(|_| TOO_LONG)?;
-        }
-        self.load(len as usize, rate, &mut ch)?;
-        Ok(Sound::new(rate, ch))
+        let mut ch: Vec<Maker> = (0..n).map(|_| Maker::new(len as usize)).collect();
+        self.load(len as usize, rate, n, |p| ch.iter_mut().zip(p).for_each(|(c, p)| c.add(p)))?;
+        Ok(Sound { ch: ch.into_iter().map(Maker::done).collect(), ..Sound::new(rate, vec![]) })
     }
-    /// The first frames, added to these channels.
-    pub fn load(&mut self, frames: usize, rate: u32, ch: &mut [Vec<f32>]) -> Result<(), String> {
-        let n = ch.len();
+    /// The first frames, in pieces, channel by channel.
+    pub fn load(&mut self, frames: usize, rate: u32, n: usize, mut to: impl FnMut(&[Vec<f32>])) -> Result<(), String> {
         if self.kind().is_none_or(|k| (k.0, k.1) != (rate, n) || k.2 < frames as u64) {
             return Err("The safety copy is damaged.".into());
         }
         self.file.seek(SeekFrom::Start(HEAD)).map_err(crate::files::plain)?;
-        let mut b = vec![0; 4 * n * 16384];
+        let mut b = vec![0; 4 * n * 65536];
+        let mut ch = vec![Vec::with_capacity(65536); n];
         let mut left = frames * 4 * n;
         while left > 0 {
             let k = left.min(b.len());
             self.file.read_exact(&mut b[..k]).map_err(crate::files::plain)?;
+            ch.iter_mut().for_each(Vec::clear);
             for f in b[..k].chunks_exact(4 * n) {
                 ch.iter_mut().zip(f.chunks_exact(4)).for_each(|(c, v)| {
                     let v = f32::from_le_bytes(v.try_into().unwrap());
                     c.push(if v.is_finite() { v } else { 0.0 });
                 });
             }
+            to(&ch);
             left -= k;
         }
         Ok(())
@@ -215,6 +213,7 @@ mod tests {
     fn a_recording_survives() {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("sound-tests").join(format!("kept-{}", std::process::id()));
         let tap = Arc::new(Tap::default());
+        let begin = std::time::Instant::now();
         tap.open(1000, 2);
         let k = Keeper::start(d.clone(), vec![("Mic: \"A/B\"".into(), 1000, 2, tap.clone())]);
         let data: Vec<f32> = (0..3000).map(|i| i as f32 / 3000.0).collect();
@@ -224,7 +223,8 @@ mod tests {
         let f = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap();
         assert_eq!(std::fs::metadata(f.path()).unwrap().len(), HEAD + 4000);
         assert!(left_over(&d).is_empty());
-        tap.push(&data[1000..], 2);
+        // When it came is told, not measured: a busy computer must not change the result.
+        tap.push_at(&data[1000..], 2, begin + Duration::from_millis(1500));
         // The program ends without saving: the file stays.
         assert!(k.problem.lock().unwrap().is_none());
         drop(k.finish());
@@ -242,12 +242,13 @@ mod tests {
         std::fs::remove_dir(&d).unwrap();
         // Much longer than the memory may hold: the beginning leaves it, and after Stop everything is there again.
         let tap = Arc::new(Tap::default());
+        let begin = std::time::Instant::now();
         tap.open(44100, 2);
         let k = Keeper::start_with(d.clone(), vec![("long".into(), 44100, 2, tap.clone())], 300_000);
         let data: Vec<f32> = (0..1_400_000u64).map(|i| (i * 7919 % 100_003) as f32 / 100_003.0).collect();
         for (i, p) in data.chunks(8820).enumerate() {
-            tap.push(p, 2);
-            // Three seconds ahead of the clock: a busy computer must not look like a silent device.
+            // By a calculated clock: a busy computer must not look like a silent device.
+            tap.push_at(p, 2, begin + Duration::from_millis(100 * (i as u64 + 1)));
             if i > 30 { std::thread::sleep(Duration::from_millis(48)) }
         }
         assert!(tap.held() < 1_000_000, "{}", tap.held());

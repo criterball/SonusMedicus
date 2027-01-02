@@ -50,8 +50,25 @@ PL
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 codesign --force -s - "$APP"; codesign -v "$APP"
 if strings -a "$APP/Contents/MacOS/SonusMedicus" | grep "/Users/" | head -3 | grep .; then echo "ERROR: a /Users/ path is inside the program" >&2; exit 1; fi
-mkdir -p "$W/dmg/SonusMedicus"; cp -R "$APP" "$W/dmg/SonusMedicus/"; cp "$ROOT/README.md" "$ROOT"/app/licences/*.txt "$W/dmg/SonusMedicus/"; cp "$ROOT/LICENSE" "$W/dmg/SonusMedicus/"
-rm -f "$OUT/SonusMedicus-$VERSION-macOS.dmg"
-hdiutil create -quiet -volname "SonusMedicus $VERSION" -srcfolder "$W/dmg" -format UDZO "$OUT/SonusMedicus-$VERSION-macOS.dmg"
+# What a Mac user expects: the app, the Applications folder to drag it onto, and the papers in a folder of their own.
+D="$W/dmg"; mkdir -p "$D/Documents"; cp -R "$APP" "$D/"; ln -s /Applications "$D/Applications"
+cp "$ROOT/README.md" "$ROOT"/app/licences/*.txt "$ROOT/LICENSE" "$D/Documents/"
+cat > "$D/How to install.txt" <<'TXT'
+1. Drag SonusMedicus onto the Applications folder in this window.
+2. Start it from Applications. macOS says that it cannot check the app, because it is not signed by Apple. Press "Done".
+3. Open System Settings, Privacy & Security, scroll down and press "Open Anyway". This is needed only once.
+   (macOS 11 to 14: right-click the app, choose "Open", then "Open" again.)
+
+Use it at your own risk: early version, no warranty. Keep backups.
+TXT
+DMG="$OUT/SonusMedicus-$VERSION-macOS.dmg"; rm -f "$DMG"
+# HFS+: readable on every macOS.
+hdiutil create -quiet -volname "SonusMedicus $VERSION" -srcfolder "$D" -fs HFS+ -format UDZO "$DMG"
+hdiutil verify -quiet "$DMG"
+# The way a user goes: open it, drag the app out, start it.
+V="$W/open"; mkdir -p "$V" "$W/Applications"; hdiutil attach -quiet -nobrowse -readonly -mountpoint "$V" "$DMG"
+[ "$(readlink "$V/Applications")" = /Applications ]; cp -R "$V/SonusMedicus.app" "$W/Applications/"; hdiutil detach -quiet "$V"
+codesign --verify --deep --strict "$W/Applications/SonusMedicus.app"
+"$W/Applications/SonusMedicus.app/Contents/MacOS/SonusMedicus" --version
 rm -rf "$W"
 lipo -info "$APP/Contents/MacOS/SonusMedicus"; echo "OK $VERSION"

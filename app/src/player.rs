@@ -100,6 +100,36 @@ impl Reader {
 pub struct Player {
     pub s: Arc<Shared>,
     _stream: cpal::Stream,
+    _ahead: Option<Ahead>,
+}
+
+/// Reads what will be played in the next seconds from the disk: the sound card must never wait for it. Ends when it is dropped.
+struct Ahead(Arc<AtomicBool>);
+
+impl Ahead {
+    fn new(sound: &Sound, s: &Arc<Shared>) -> Option<Ahead> {
+        if !sound.ch.iter().any(|c| c.data.on_disk()) {
+            return None;
+        }
+        let read = |sound: &Sound, at: usize| sound.ch.iter().for_each(|c| c.data.fetch(at.saturating_sub(TAPS)..at + sound.rate as usize * 20));
+        read(sound, s.at());
+        let over = Arc::new(AtomicBool::new(false));
+        let (o, sound, s) = (over.clone(), sound.clone(), s.clone());
+        std::thread::spawn(move || while !o.load(Relaxed) {
+            read(&sound, s.at());
+            // Repeating: the beginning is needed again.
+            if s.again.load(Relaxed) {
+                read(&sound, s.from.load(Relaxed));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+        Some(Ahead(over))
+    }
+}
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
 }
 
 impl Shared {
@@ -147,6 +177,7 @@ impl Player {
         let c = d.default_output_config().map_err(bad)?;
         let format = c.sample_format();
         let c: cpal::StreamConfig = c.into();
+        let ahead = Ahead::new(&sound, &s);
         let r = Reader::new(sound, s.clone(), c.sample_rate);
         let st = match format {
             cpal::SampleFormat::F32 => stream::<f32>(&d, c, r),
@@ -156,7 +187,7 @@ impl Player {
             f => return Err(format!("The speakers want a kind of sound that is not known here ({f}).")),
         }.map_err(bad)?;
         st.play().map_err(bad)?;
-        Ok(Player { s, _stream: st })
+        Ok(Player { s, _stream: st, _ahead: ahead })
     }
 }
 

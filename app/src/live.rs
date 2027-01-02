@@ -1,6 +1,7 @@
 //! What happens to a recording besides being recorded: settings, the live chain for the meters, and the work after Stop.
 //! The untouched sound is always what is recorded; everything here works on a copy.
 
+use crate::big::Maker;
 use crate::fx::{self, Filter};
 use crate::sound::{from_db, Sound};
 use serde::{Deserialize, Serialize};
@@ -251,15 +252,20 @@ fn process(s: &Sound, room: Option<&Sound>, o: &Options, louder: bool) -> Sound 
     }
     let hum = if o.hum { fx::where_it_hums(s, o.mains as f64) } else { None };
     let mut live = Live::new(o, s.rate, hum);
-    let mut ch = vec![Vec::with_capacity(s.len()); s.ch.len().min(2)];
-    for a in (0..s.len()).step_by(65536) {
+    let n = s.ch.len().min(2);
+    let mut run = |to: &mut dyn FnMut(usize, &mut dyn Iterator<Item = f32>)| for a in (0..s.len()).step_by(65536) {
         let mut x = frames(s, a..(a + 65536).min(s.len()));
         live.run(&mut x);
-        ch.iter_mut().enumerate().for_each(|(c, to)| to.extend(x.iter().map(|v| v[c])));
+        (0..n).for_each(|c| to(c, &mut x.iter().map(|v| v[c])));
+    };
+    if !o.limit && !louder {
+        let mut ch: Vec<Maker> = (0..n).map(|_| Maker::new(s.len())).collect();
+        run(&mut |c, x| ch[c].add_each(x));
+        return Sound { ch: ch.into_iter().map(Maker::done).collect(), marks: s.marks.clone(), ..Sound::new(s.rate, vec![]) };
     }
-    if o.limit || louder {
-        fx::limit(&mut ch, s.rate, from_db(-1.0));
-    }
+    let mut ch = vec![Vec::with_capacity(s.len()); n];
+    run(&mut |c, x| ch[c].extend(x));
+    fx::limit(&mut ch, s.rate, from_db(-1.0));
     Sound { marks: s.marks.clone(), ..Sound::new(s.rate, ch) }
 }
 
@@ -311,8 +317,14 @@ pub struct Track {
     pub room: Option<Sound>,
 }
 
+/// Every sample by itself; the first number is its place.
+fn each(s: &Sound, f: impl Fn(usize, f32) -> f32) -> Sound {
+    let ch = s.ch.iter().map(|c| { let mut m = Maker::new(s.len()); m.add_each(c.data.iter().enumerate().map(|(i, v)| f(i, *v))); m.done() }).collect();
+    Sound { ch, ..Sound::new(s.rate, vec![]) }
+}
+
 pub fn finish(list: Vec<Track>, o: &Options, separate: bool, marks: &[f64]) -> Option<Vec<Made>> {
-    let up = |s: &Sound, db: f32| if db == 0.0 { s.clone() } else { Sound::new(s.rate, s.ch.iter().map(|c| c.data.iter().map(|v| v * from_db(db)).collect()).collect()) };
+    let up = |s: &Sound, db: f32| if db == 0.0 { s.clone() } else { each(s, |_, v| v * from_db(db)) };
     let mark = |mut s: Sound| { s.marks = std::sync::Arc::new(marks.iter().map(|t| (t * s.rate as f64) as usize).filter(|m| *m < s.len()).collect()); s };
     let mut levels: Vec<Sound> = list.iter().map(|t| up(&t.sound, t.gain)).collect();
     let duck = o.duck > 0.0 && list.iter().any(|t| t.mic) && list.iter().any(|t| !t.mic);
@@ -321,7 +333,7 @@ pub fn finish(list: Vec<Track>, o: &Options, separate: bool, marks: &[f64]) -> O
         for (_, l) in list.iter().zip(levels.iter_mut()).filter(|t| !t.0.mic) {
             // Ten steps in a tenth of a second, and a straight line between them.
             let at = |i: usize| { let t = i as f32 * 100.0 / l.rate as f32; let k = t as usize; let g = |k: usize| down.get(k).copied().unwrap_or(1.0); g(k) + (g(k + 1) - g(k)) * t.fract() };
-            *l = Sound::new(l.rate, l.ch.iter().map(|c| c.data.iter().enumerate().map(|(i, v)| v * at(i)).collect()).collect());
+            *l = each(l, |i, v| v * at(i));
         }
     }
     let any = duck || list.iter().any(|l| l.gain != 0.0);
@@ -387,7 +399,7 @@ mod tests {
         let x: Vec<f32> = [tone(300.0, 0.5, 3.0), tone(300.0, 0.05, 3.0)].concat().iter().zip(tone(25.0, 0.2, 6.0)).map(|(a, b)| a + b).collect();
         let s = Sound::new(R, vec![x.clone()]);
         let m = finish(vec![track("Mic", s, 0.0)], &Options { noise: 0.0, ..Options::default().preset("Voice") }, false, &[1.0, 99.0]).unwrap();
-        assert_eq!((m.len(), &*m[0].raw.ch[0].data, &**m[0].raw.marks), (1, &x, &[8000][..]));
+        assert_eq!((m.len(), &**m[0].raw.ch[0].data, &**m[0].raw.marks), (1, &x[..], &[8000][..]));
         let d = &m[0].done.as_ref().unwrap().ch[0].data;
         let (l, q) = (top(&d[16000..23000]), top(&d[40000..47000]));
         eprintln!("loud {l:.3}, quiet {q:.3}");

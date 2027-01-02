@@ -25,8 +25,14 @@ impl Guard {
             let _awake = Awake::new();
             let h = cpal::default_host();
             let mut turn = 0u32;
+            let mut before = slept();
             while !s.load(Relaxed) {
+                let (now, was) = (slept(), before);
+                before = now;
                 for g in &mut list {
+                    if now - was > 2.0 {
+                        g.tap.note(&format!("The computer slept for {}. The recording rested meanwhile.", if now - was < 90.0 { format!("{:.0} seconds", now - was) } else { format!("{:.0} minutes", (now - was) / 60.0) }));
+                    }
                     g.look(&h, turn);
                 }
                 turn += 1;

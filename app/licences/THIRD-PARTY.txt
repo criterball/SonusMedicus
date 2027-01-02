@@ -207,11 +207,12 @@ objc2-foundation 0.3.2 | MIT | https://github.com/madsmtm/objc2
 objc2-uniform-type-identifiers 0.3.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/madsmtm/objc2
 once_cell 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell | by Aleksey Kladov
 openssl-probe 0.2.2 | MIT OR Apache-2.0 | https://github.com/rustls/openssl-probe | by Alex Crichton
-oplon 1.0.0 | MIT | https://codeberg.org/sbechet/oplon | by Sébastien Béchet
 opus-pure 0.2.7 | BSD-3-Clause | https://github.com/stephenberry/opus-pure
 ordered-float 5.4.0 | MIT | https://github.com/reem/rust-ordered-float | by Jonathan Reem, Matt Brubeck
 ordered-stream 0.2.1 | MIT OR Apache-2.0 | https://github.com/z-galaxy/ordered-stream | by Daniel De Graaf, Zeeshan Ali Khan
 owned_ttf_parser 0.25.3 | Apache-2.0 | https://github.com/alexheretic/owned-ttf-parser | by Alex Butler
+oxideav-ac3 0.0.16 | MIT | https://github.com/OxideAV/oxideav-ac3 | by Mark Karpeles
+oxideav-core 0.3.0 | MIT | https://github.com/OxideAV/oxideav-core | by Mark Karpeles
 parking 2.2.1 | Apache-2.0 OR MIT | https://github.com/smol-rs/parking | by Stjepan Glavina, The Rust Project Developers
 parking_lot 0.12.5 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot | by Amanieu d'Antras
 parking_lot_core 0.9.12 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot | by Amanieu d'Antras
@@ -271,7 +272,6 @@ serde_derive 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde | b
 serde_json 1.0.158 | MIT OR Apache-2.0 | https://github.com/serde-rs/json
 serde_repr 0.1.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-repr | by David Tolnay
 sha2 0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes | by RustCrypto Developers
-sidera 1.1.1 | MIT | https://codeberg.org/sbechet/sidera | by Sébastien Béchet
 signal-hook-registry 1.4.9 | MIT OR Apache-2.0 | https://github.com/vorner/signal-hook | by Michal 'vorner' Vaner, Masaki Hara
 simd-adler32 0.3.10 | MIT | https://github.com/mcountryman/simd-adler32 | by Marvin Countryman
 slab 0.4.12 | MIT | https://github.com/tokio-rs/slab | by Carl Lerche
@@ -393,8 +393,6 @@ x11rb-protocol 0.13.2 | MIT OR Apache-2.0 | https://github.com/psychon/x11rb | b
 xcursor 0.3.12 | MIT | https://github.com/esposm03/xcursor-rs | by Samuele Esposito
 xkbcommon-dl 0.4.2 | MIT | https://github.com/rust-windowing/xkbcommon-dl | by Francesca Frangipane
 xkeysym 0.2.1 | MIT OR Apache-2.0 OR Zlib | https://github.com/notgull/xkeysym | by John Nunley
-xmrs 0.15.2 | MIT | https://codeberg.org/sbechet/xmrs | by Sebastien Bechet
-xmrsplayer 0.15.0 | MIT | https://codeberg.org/sbechet/xmrsplayer | by Sebastien Bechet
 yoke 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x | by Manish Goregaokar
 yoke-derive 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x | by Manish Goregaokar
 zbus 5.19.2 | MIT | https://github.com/z-galaxy/zbus/ | by Zeeshan Ali Khan
@@ -7341,31 +7339,6 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Applies to: oplon 1.0.0, sidera 1.1.1
-
-MIT License
-
-Copyright (c) 2026 Sébastien Béchet
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-==============================================================================
 Applies to: opus-pure 0.2.7
 
 Copyright 2026 Stephen Berry
@@ -7445,6 +7418,31 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+Applies to: oxideav-ac3 0.0.16, oxideav-core 0.3.0
+
+MIT License
+
+Copyright (c) 2026 Karpelès Lab Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ==============================================================================
 Applies to: parking 2.2.1
@@ -12185,31 +12183,6 @@ Permission is granted to anyone to use this software for any purpose, including 
 2. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
 
 3. This notice may not be removed or altered from any source distribution.
-
-==============================================================================
-Applies to: xmrs 0.15.2, xmrsplayer 0.15.0
-
-MIT License
-
-Copyright (c) 2023-2024 Sébastien Béchet
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 ==============================================================================
 Applies to: zbus 5.19.2, zbus_macros 5.19.2, zbus_names 4.3.5, zbus_xml 5.2.1, zvariant 5.15.2, zvariant_derive 5.15.1

@@ -363,25 +363,22 @@ pub fn speech_in_3gp(b: &[u8]) -> Option<Vec<u8>> {
 fn tracker(b: &[u8], p: &Progress) -> Opened {
     const RATE: u32 = 48000;
     const LONGEST: usize = RATE as usize * 3600;
-    let m = xmrs::prelude::Module::load(b).map_err(|_| "This tracker file cannot be read; it may be damaged.")?;
-    let mut play = xmrsplayer::prelude::XmrsPlayer::new(&m, RATE, 0);
-    play.set_max_loop_count(1);
-    // Half as loud while playing, so that loud moments are not cut off at the top.
-    play.set_amplification(xmrs::core::fixed::units::Amplification::from_raw_q4_12(0x800));
-    let all = (play.duration_seconds() * RATE as f64).max(1.0);
-    let mut ch = vec![vec![]; 2];
-    while let Some((l, r)) = play.sample(true) {
-        ch[0].push(l as f32 / 16384.0);
-        ch[1].push(r as f32 / 16384.0);
-        let n = ch[0].len();
-        if n % 8192 == 0 {
-            p.done.store((n as f64 / all * 1000.0).min(999.0) as u32, Relaxed);
-            if p.cancel.load(Relaxed) {
-                return Err(String::new());
-            }
-        }
-        if n >= LONGEST {
-            break;
+    use crate::tunes::{engine, load};
+    let load::Loaded { song, notes } = load::read(b)?;
+    let title = song.name.trim_matches(['\0', ' ']).to_string();
+    let song = std::sync::Arc::new(song);
+    let all = (engine::length(&song) as f64 * RATE as f64) as usize;
+    let mut play = engine::Engine::new(song, RATE);
+    play.start(0, 0);
+    let mut ch = vec![Vec::with_capacity(all.min(LONGEST)); 2];
+    let mut part = vec![[0f32; 2]; 4096];
+    while ch[0].len() < all.min(LONGEST) {
+        let n = part.len().min(all.min(LONGEST) - ch[0].len());
+        play.render(&mut part[..n]);
+        part[..n].iter().for_each(|f| ch.iter_mut().zip(f).for_each(|(c, v)| c.push(*v)));
+        p.done.store((ch[0].len() as f64 / all as f64 * 999.0) as u32, Relaxed);
+        if p.cancel.load(Relaxed) {
+            return Err(String::new());
         }
     }
     if ch[0].is_empty() {
@@ -392,8 +389,8 @@ fn tracker(b: &[u8], p: &Progress) -> Opened {
         ch.iter_mut().flatten().for_each(|v| *v /= top);
     }
     let note = if ch[0].len() >= LONGEST { "This tune never ends; the first hour was taken." } else { "Tracker music was turned into sound; the single notes cannot be edited here." };
-    let title = m.name.trim_matches(['\0', ' ']).to_string();
-    Ok((Sound { tags: std::sync::Arc::new(crate::tags::Tags { title, ..Default::default() }), ..Sound::new(RATE, ch) }, Some(note.into())))
+    let note = notes.iter().fold(note.to_string(), |a, n| a + " " + n);
+    Ok((Sound { tags: std::sync::Arc::new(crate::tags::Tags { title, ..Default::default() }), ..Sound::new(RATE, ch) }, Some(note)))
 }
 
 /// How to read a file nobody knows.
@@ -592,8 +589,11 @@ mod tests {
                     b[1080..1084].copy_from_slice(b"M.K.");
                 }
                 let _ = speech_in_3gp(&b);
-                if let Some(f) = reader(&b, "") && f as *const () != tracker as *const () {
-                    let _ = f(&b, &Progress::default());
+                if let Some(f) = reader(&b, "") {
+                    // A damaged tune could play for an hour: stop after its first moment.
+                    let p = Progress::default();
+                    p.cancel.store(f as *const () == tracker as *const (), Relaxed);
+                    let _ = f(&b, &p);
                 }
             }
         }

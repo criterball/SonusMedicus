@@ -1,30 +1,40 @@
 //! A sound in memory, the picture data for drawing it, and the plain edits (cut, paste, fades, louder).
 
+use crate::big::{Maker, Samples};
 use crate::tags::Tags;
 use std::ops::Range;
 use std::sync::Arc;
 
 /// Samples per step of the coarse picture data.
-const BLOCK: usize = 256;
+pub const BLOCK: usize = 256;
 
 #[derive(Clone)]
 pub struct Channel {
-    pub data: Arc<Vec<f32>>,
+    pub data: Arc<Samples>,
     /// Lowest and highest sample of every BLOCK samples.
     peaks: Arc<Vec<(f32, f32)>>,
 }
 
-fn low_high(s: &[f32]) -> (f32, f32) {
+pub fn low_high(s: &[f32]) -> (f32, f32) {
     s.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)))
 }
 
 impl Channel {
     pub fn new(data: Vec<f32>) -> Channel {
-        Channel::shared(Arc::new(data))
+        Maker::of(data)
     }
-    pub fn shared(data: Arc<Vec<f32>>) -> Channel {
+    pub fn shared(data: Arc<Samples>) -> Channel {
         let peaks = data.chunks(BLOCK).map(low_high).collect();
         Channel { data, peaks: Arc::new(peaks) }
+    }
+    pub fn ready(data: Arc<Samples>, peaks: Arc<Vec<(f32, f32)>>) -> Channel {
+        Channel { data, peaks }
+    }
+    /// These stretches, one after the other.
+    fn joined(parts: &[&[f32]]) -> Channel {
+        let mut m = Maker::new(parts.iter().map(|p| p.len()).sum());
+        parts.iter().for_each(|p| m.add(p));
+        m.done()
     }
     /// Lowest and highest value in a stretch: exact for short stretches, from the coarse data for long ones.
     pub fn range(&self, r: Range<usize>) -> Option<(f32, f32)> {
@@ -60,6 +70,11 @@ impl Sound {
     pub fn seconds(&self, samples: usize) -> f64 {
         samples as f64 / self.rate as f64
     }
+    /// So long that working on it takes a noticeable while.
+    pub fn large(&self) -> bool {
+        self.len() * self.ch.len() > 20_000_000
+    }
+    #[cfg(test)]
     fn map(&self, f: impl Fn(&[f32]) -> Vec<f32>) -> Sound {
         Sound { ch: self.ch.iter().map(|c| Channel::new(f(&c.data))).collect(), ..self.clone() }
     }
@@ -69,13 +84,18 @@ impl Sound {
         if n == now {
             return self.clone();
         }
-        let mean = |of: &[usize]| (0..self.len()).map(|i| of.iter().map(|c| self.ch[*c].data[i]).sum::<f32>() / of.len() as f32).collect::<Vec<f32>>();
+        let mean = |of: &[usize]| {
+            let mut m = Maker::new(self.len());
+            let of: Vec<&[f32]> = of.iter().map(|c| &self.ch[*c].data[..]).collect();
+            m.add_each((0..self.len()).map(|i| of.iter().map(|c| c[i]).sum::<f32>() / of.len() as f32));
+            m.done()
+        };
         let ch = (0..n).map(|c| match () {
             _ if n == 1 => mean(&(0..now).collect::<Vec<_>>()),
-            _ if now < n => self.ch[c.min(now - 1)].data.to_vec(),
+            _ if now < n => self.ch[c.min(now - 1)].clone(),
             _ => mean(&(c..now).step_by(n).collect::<Vec<_>>()),
         });
-        Sound { tags: self.tags.clone(), marks: self.marks.clone(), ..Sound::new(self.rate, ch.collect()) }
+        Sound { ch: ch.collect(), ..self.clone() }
     }
     /// The same sound at another rate, with a long, steep filter.
     pub fn at_rate(&self, rate: u32) -> Sound {
@@ -116,24 +136,28 @@ impl Sound {
                 let one = &one;
                 s.spawn(move || one(&c.data, i * size, part));
             });
-            out
+            Channel::new(out)
         });
         let marks = self.marks.iter().map(|m| (*m as u64 * rate as u64 / self.rate as u64) as usize).collect();
-        Sound { tags: self.tags.clone(), marks: Arc::new(marks), ..Sound::new(rate, ch.collect()) }
+        Sound { rate, ch: ch.collect(), tags: self.tags.clone(), marks: Arc::new(marks) }
     }
     pub fn part(&self, r: Range<usize>) -> Sound {
         let marks = self.marks.iter().filter(|m| r.contains(m)).map(|m| m - r.start).collect();
-        Sound { marks: Arc::new(marks), ..self.map(|d| d[r.clone()].to_vec()) }
+        Sound { marks: Arc::new(marks), ch: self.ch.iter().map(|c| if r == (0..self.len()) { c.clone() } else { Channel::joined(&[&c.data[r.clone()]]) }).collect(), ..self.clone() }
     }
     pub fn without(&self, r: Range<usize>) -> Sound {
         let marks = self.marks.iter().filter(|m| !r.contains(m)).map(|m| if *m >= r.end { m - r.len() } else { *m }).collect();
-        Sound { marks: Arc::new(marks), ..self.map(|d| [&d[..r.start], &d[r.end..]].concat()) }
+        Sound { marks: Arc::new(marks), ch: self.ch.iter().map(|c| Channel::joined(&[&c.data[..r.start], &c.data[r.end..]])).collect(), ..self.clone() }
     }
     /// Puts `other` in place of `r` (an empty stretch: puts it between). A missing channel is filled from the first one.
     pub fn with(&self, r: Range<usize>, other: &Sound) -> Sound {
         let ch = self.ch.iter().enumerate().map(|(i, c)| {
             let o = other.ch.get(i).or(other.ch.first());
-            Channel::new([&c.data[..r.start], o.map_or(&[][..], |o| &o.data[..]), &c.data[r.end..]].concat())
+            match o {
+                // All of it is replaced.
+                Some(o) if r == (0..self.len()) => o.clone(),
+                _ => Channel::joined(&[&c.data[..r.start], o.map_or(&[][..], |o| &o.data[..]), &c.data[r.end..]]),
+            }
         });
         let old = self.marks.iter();
         let marks = old.clone().filter(|m| **m < r.start).copied().chain(other.marks.iter().map(|m| m + r.start)).chain(old.filter(|m| **m >= r.end).map(|m| m - r.len() + other.len())).collect();

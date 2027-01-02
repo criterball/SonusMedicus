@@ -74,33 +74,84 @@ impl Doc {
         self.look.show(self.look.from, w, n);
     }
     pub fn change(&mut self, what: &str, new: Sound, select: Range<usize>) {
-        let whole = self.look.to - self.look.from >= self.sound.len() as f64 - 1.0;
-        let old = std::mem::replace(&mut self.sound, new);
-        let sel = std::mem::replace(&mut self.look.select, select);
-        self.changed = true;
-        self.undo.push(Step::new(what, sel, &old, &self.sound));
+        let step = Step::new(what, 0..0, &self.sound, &new);
+        self.change_with(step, new, select);
+    }
+    /// With the step back that was worked out before.
+    fn change_with(&mut self, step: Step, new: Sound, select: Range<usize>) {
+        self.put(new, select, step, |d| &mut d.undo);
         self.redo.clear();
         crate::past::tidy(self.undo.iter(), crate::settings::folder());
-        if whole {
-            (self.look.from, self.look.to) = (0.0, self.sound.len() as f64);
-        }
-        self.fit();
     }
-    fn step(&mut self, back: bool) -> Option<Result<String, String>> {
-        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        // If it cannot be read back, nothing changes.
-        let s = match from.last()?.apply(&self.sound) { Ok(s) => s, Err(e) => return Some(Err(e)) };
-        let Step { what, select, .. } = from.pop()?;
+    fn put(&mut self, new: Sound, select: Range<usize>, mut step: Step, to: impl Fn(&mut Doc) -> &mut Vec<Step>) {
         let whole = self.look.to - self.look.from >= self.sound.len() as f64 - 1.0;
+        self.sound = new;
+        step.select = std::mem::replace(&mut self.look.select, select);
+        to(self).push(step);
         self.changed = true;
-        let old = std::mem::replace(&mut self.sound, s);
-        to.push(Step::new(&what, std::mem::replace(&mut self.look.select, select), &old, &self.sound));
         if whole {
             (self.look.from, self.look.to) = (0.0, self.sound.len() as f64);
         }
         self.fit();
-        Some(Ok(what))
     }
+}
+
+/// The result of an edit, before the window takes it over.
+#[derive(Default)]
+pub struct Edited {
+    /// What was copied or cut.
+    clip: Option<Sound>,
+    /// The new sound, the chosen stretch in it, and the step back.
+    new: Option<(Sound, Range<usize>, Step)>,
+    cursor: Option<usize>,
+    /// Show all of it.
+    all: bool,
+    note: Option<String>,
+    /// Undone, or done again.
+    way: Option<bool>,
+}
+
+/// Works out an edit. `step`: what to undo or to do again. `clip`: what to paste.
+fn edited(c: Cmd, s: &Sound, sel: Range<usize>, cursor: usize, clip: Option<Sound>, step: Option<Step>) -> Result<Edited, String> {
+    let len = s.len();
+    let change = |what: &str, new: Sound, r: Range<usize>| { let step = Step::new(what, 0..0, s, &new); Some((new, r, step)) };
+    Ok(match c {
+        Cmd::Undo | Cmd::Redo => {
+            let Some(step) = step else { return Ok(Edited::default()) };
+            // If it cannot be read back, nothing changes.
+            let new = step.apply(s)?;
+            let note = format!("{}: {}", if c == Cmd::Undo { "Undone" } else { "Done again" }, step.what);
+            Edited { new: change(&step.what, new, step.select.clone()), note: Some(note), way: Some(c == Cmd::Undo), ..Edited::default() }
+        }
+        Cmd::Copy => Edited { clip: Some(s.part(sel)), note: Some("Copied. Click where it should go, then press Paste.".into()), ..Edited::default() },
+        Cmd::Cut | Cmd::Delete => {
+            let clip = (c == Cmd::Cut).then(|| s.part(sel.clone()));
+            Edited { clip, cursor: Some(sel.start), new: change(if c == Cmd::Cut { "Cut" } else { "Delete" }, s.without(sel), 0..0), ..Edited::default() }
+        }
+        Cmd::Trim => Edited { new: change("Keep only this", s.part(sel), 0..0), all: true, ..Edited::default() },
+        Cmd::Paste => {
+            // The other sound may have been measured at another rate.
+            let clip = clip.ok_or("There is nothing to paste.")?.at_rate(s.rate);
+            let at = if sel.is_empty() { cursor..cursor } else { sel };
+            Edited { new: change("Paste", s.with(at.clone(), &clip), at.start..at.start + clip.len()), ..Edited::default() }
+        }
+        Cmd::Mix => {
+            let clip = clip.ok_or("There is nothing to paste.")?.at_rate(s.rate);
+            let at = if sel.is_empty() { cursor } else { sel.start };
+            let r = at..at + clip.len();
+            // Longer than what is there: the sound grows.
+            let long = if r.end > len { s.with(len..len, &Sound::new(s.rate, vec![vec![0.0; r.end - len]])) } else { s.clone() };
+            let mut over = long.part(r.clone());
+            for (i, ch) in over.ch.iter_mut().enumerate() {
+                let o = &clip.ch[i.min(clip.ch.len() - 1)].data;
+                let mut m = crate::big::Maker::new(r.len());
+                m.add_each(ch.data.iter().zip(o.iter()).map(|(a, b)| a + b));
+                *ch = m.done();
+            }
+            Edited { new: change("Mix", long.with(r.clone(), &over), r), ..Edited::default() }
+        }
+        _ => Edited::default(),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -474,7 +525,7 @@ impl App {
                     self.dialog = App::effect(e);
                 }
             }
-            _ => self.edit(c, clip),
+            _ => self.edit(ctx, c, clip),
         }
     }
 
@@ -487,56 +538,48 @@ impl App {
         self.now = self.docs.len() - 1;
     }
 
-    fn edit(&mut self, c: Cmd, clip: Option<Sound>) {
+    fn take_edit(&mut self, id: usize, e: Edited) {
+        let Some(d) = self.docs.iter_mut().find(|d| d.id == id) else { return };
+        if let Some((new, r, step)) = e.new {
+            match e.way {
+                None => d.change_with(step, new, r),
+                Some(back) => {
+                    if back { &mut d.undo } else { &mut d.redo }.pop();
+                    d.put(new, r, step, |d| if back { &mut d.redo } else { &mut d.undo });
+                }
+            }
+        }
+        if let Some(at) = e.cursor {
+            d.look.cursor = at;
+        }
+        if e.all {
+            d.look = Look::all(d.sound.len());
+        }
+        self.clip = e.clip.or(self.clip.take());
+        self.note = e.note.unwrap_or(std::mem::take(&mut self.note));
+    }
+
+    fn edit(&mut self, ctx: &egui::Context, c: Cmd, clip: Option<Sound>) {
         let Some(d) = self.docs.get_mut(self.now) else { return };
         let (sel, len, rate) = (d.look.select.clone(), d.sound.len(), d.sound.rate as usize);
         match c {
-            Cmd::Undo | Cmd::Redo => {
-                self.playing = false;
-                if let Some(w) = d.step(c == Cmd::Undo) {
-                    self.note = match w { Ok(w) => format!("{}: {w}", if c == Cmd::Undo { "Undone" } else { "Done again" }), Err(e) => e };
-                }
-            }
-            Cmd::Cut | Cmd::Copy | Cmd::Delete => {
-                if c != Cmd::Delete {
-                    self.clip = Some(d.sound.part(sel.clone()));
-                }
+            Cmd::Undo | Cmd::Redo | Cmd::Cut | Cmd::Copy | Cmd::Delete | Cmd::Paste | Cmd::Mix | Cmd::Trim => {
                 if c != Cmd::Copy {
                     self.playing = false;
-                    let new = d.sound.without(sel.clone());
-                    d.change(if c == Cmd::Cut { "Cut" } else { "Delete" }, new, 0..0);
-                    d.look.cursor = sel.start;
-                } else {
-                    self.note = "Copied. Click where it should go, then press Paste.".into();
                 }
-            }
-            Cmd::Paste | Cmd::Mix => {
-                // The other sound may have been measured at another rate.
-                let clip = clip.unwrap().at_rate(d.sound.rate);
-                self.playing = false;
-                let at = if sel.is_empty() { d.look.cursor..d.look.cursor } else if c == Cmd::Paste { sel } else { sel.start..sel.start };
-                let n = clip.len();
-                if c == Cmd::Paste {
-                    let new = d.sound.with(at.clone(), &clip);
-                    d.change("Paste", new, at.start..at.start + n);
+                let step = match c { Cmd::Undo => d.undo.last(), Cmd::Redo => d.redo.last(), _ => None }.cloned();
+                let (id, s, cursor) = (d.id, d.sound.clone(), d.look.cursor);
+                if s.large() || clip.as_ref().is_some_and(Sound::large) {
+                    // It takes a while: the window stays alive and shows that something happens.
+                    let what = match c { Cmd::Undo => "Undoing", Cmd::Redo => "Doing it again", Cmd::Cut => "Cutting", Cmd::Copy => "Copying", Cmd::Delete => "Deleting", Cmd::Trim => "Keeping only this", Cmd::Mix => "Mixing", _ => "Pasting" };
+                    self.job = Some(Job::start(what.into(), ctx.clone(), move |p| {
+                        p.done.store(u32::MAX, Relaxed);
+                        let e = edited(c, &s, sel, cursor, clip, step)?;
+                        if p.cancel.load(Relaxed) { Err(String::new()) } else { Ok(Done::Edited(id, Box::new(e))) }
+                    }));
                 } else {
-                    // Longer than what is there: the sound grows.
-                    let r = at.start..at.start + n;
-                    let long = if r.end > len { d.sound.with(len..len, &Sound::new(d.sound.rate, vec![vec![0.0; r.end - len]])) } else { d.sound.clone() };
-                    let mut over = long.part(r.clone());
-                    for (i, ch) in over.ch.iter_mut().enumerate() {
-                        let o = &clip.ch[i.min(clip.ch.len() - 1)].data;
-                        *ch = sound::Channel::new(ch.data.iter().zip(o.iter()).map(|(a, b)| a + b).collect());
-                    }
-                    let new = long.with(r.clone(), &over);
-                    d.change("Mix", new, r);
+                    match edited(c, &s, sel, cursor, clip, step) { Ok(e) => self.take_edit(id, e), Err(e) => self.note = e }
                 }
-            }
-            Cmd::Trim => {
-                self.playing = false;
-                let new = d.sound.part(sel);
-                d.change("Keep only this", new, 0..0);
-                d.look = Look::all(d.sound.len());
             }
             Cmd::SelectAll => d.look.select = 0..len,
             Cmd::SelectNone => d.look.select = 0..0,
@@ -676,10 +719,11 @@ impl App {
                     self.note += " Several songs in it? File, Split into songs.";
                 }
             }
-            Ok(Done::Changed(id, name, new, r, note)) => {
+            Ok(Done::Edited(id, e)) => self.take_edit(id, *e),
+            Ok(Done::Changed(id, name, new, r, note, step)) => {
                 if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
                     let sel = if d.look.select.is_empty() { 0..0 } else { r };
-                    d.change(name, new, sel);
+                    d.change_with(step, new, sel);
                     self.note = format!("Done: {name}. {note}{}Not what you wanted? Press Undo.", if note.is_empty() { "" } else { " " });
                 }
             }
@@ -846,7 +890,7 @@ impl App {
             self.leaving = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
-            self.edit(Cmd::Close, None);
+            self.edit(ctx, Cmd::Close, None);
         }
     }
 
@@ -857,7 +901,7 @@ impl App {
         let (id, part, s, v) = (d.id, d.part(), d.sound.clone(), v.to_vec());
         let name = effects::get(kind).name;
         self.job = Some(Job::start(name.into(), ctx.clone(), move |p| {
-            fx::apply(&s, part, kind, &v, p).map(|(new, r, note)| Done::Changed(id, name, new, r, note))
+            fx::apply(&s, part, kind, &v, p).map(|(new, r, note)| { let step = Step::new(name, 0..0, &s, &new); Done::Changed(id, name, new, r, note, step) })
         }));
     }
 
@@ -1556,6 +1600,35 @@ mod tests {
         let s = &a.docs[0].sound;
         assert_eq!((s.len(), s.ch[1].data[100]), (1600, 0.25));
         assert!((s.ch[1].data[800] - 0.75).abs() < 0.01 && (s.ch[0].data[1300] - 0.5).abs() < 0.01);
+    }
+    #[test]
+    fn large_edits_go_on_in_the_background() {
+        let ctx = egui::Context::default();
+        let mut a = App::new(&ctx, StartOptions { test: true, ..Default::default() });
+        let v: Vec<f32> = (0..10_500_000).map(|i| (i % 9973) as f32 / 9973.0).collect();
+        a.add(Doc::new("t", Sound::new(48000, vec![v.clone(), v.clone()])));
+        let same = |a: &App| (a.docs[0].sound.len(), a.docs[0].sound.ch.iter().all(|c| *c.data == v));
+        let n = v.len();
+        a.docs[0].look.select = 3_000_000..9_000_000;
+        a.run(&ctx, Cmd::Cut);
+        assert!(a.job.is_some() && a.docs[0].sound.len() == n, "the window does not wait");
+        wait(&mut a);
+        assert_eq!((a.docs[0].sound.len(), a.docs[0].look.cursor, a.clip.as_ref().unwrap().len()), (n - 6_000_000, 3_000_000, 6_000_000));
+        a.run(&ctx, Cmd::Paste);
+        wait(&mut a);
+        assert!(same(&a) == (n, true) && a.docs[0].look.select == (3_000_000..9_000_000));
+        for (c, len) in [(Cmd::Trim, 6_000_000), (Cmd::Undo, n), (Cmd::Undo, n - 6_000_000), (Cmd::Undo, n), (Cmd::Redo, n - 6_000_000), (Cmd::Undo, n)] {
+            a.run(&ctx, c);
+            wait(&mut a);
+            assert_eq!(a.docs[0].sound.len(), len, "{c:?}");
+        }
+        assert!(same(&a).1 && a.docs[0].undo.is_empty() && a.docs[0].redo.len() == 3);
+        // Stop: everything stays as it was.
+        a.docs[0].look.select = 0..n / 2;
+        a.run(&ctx, Cmd::Delete);
+        a.job.as_ref().unwrap().progress.cancel.store(true, Relaxed);
+        wait(&mut a);
+        assert!(same(&a) == (n, true));
     }
     #[test]
     fn edit_and_undo() {

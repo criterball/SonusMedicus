@@ -1,8 +1,9 @@
 //! What the effects do to the samples. Everything here is our own code; nothing is played or shown.
 
+use crate::big::Maker;
 use crate::effects::Kind;
 use crate::files::Progress;
-use crate::sound::{from_db, Sound};
+use crate::sound::{from_db, Channel, Sound};
 use std::f64::consts::{PI, TAU};
 use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
@@ -39,10 +40,20 @@ fn wide(k: Kind) -> bool {
     matches!(k, Hiss | Hum | Clicks | Restore | Voice | Equalizer | Compressor | Limiter | Gate | NoVoice | SmartVoice)
 }
 
+/// What was learned once from the whole part, for the next pieces of it.
+#[derive(Default)]
+struct Known {
+    noise: std::cell::OnceCell<Vec<Vec<f32>>>,
+    hum: std::cell::OnceCell<Option<f64>>,
+    /// Clicks found so far.
+    clicks: std::cell::Cell<usize>,
+    /// The sound is worked out in pieces: more run-up for each, and the same steps as if it were done in one go.
+    pieces: bool,
+}
+
 /// Works out `piece`, which lies inside the chosen `part`. What must be learned first (the noise, the loudest point) is
 /// learned from the whole part, so a short piece for listening sounds the same as the final result.
-fn work(s: &Sound, part: &Range<usize>, piece: &Range<usize>, kind: Kind, v: &[f32], p: &Progress) -> Result<Out, String> {
-    let w = Way { p, from: 0.0, to: 1.0 };
+fn work(s: &Sound, part: &Range<usize>, piece: &Range<usize>, kind: Kind, v: &[f32], known: &Known, w: Way) -> Result<Out, String> {
     let (rate, len) = (s.rate, s.len());
     if piece.is_empty() {
         return Err("There is no sound here.".into());
@@ -55,10 +66,14 @@ fn work(s: &Sound, part: &Range<usize>, piece: &Range<usize>, kind: Kind, v: &[f
         s.ch.iter().map(|c| c.data[piece.clone()].iter().enumerate().map(|(i, x)| f(*x, (off + i) as f32 / n)).collect()).collect()
     };
     if wide(kind) {
-        let from = piece.start.saturating_sub(rate as usize);
+        let mut from = piece.start.saturating_sub(rate as usize);
+        if known.pieces {
+            let first = part.start.saturating_sub(rate as usize);
+            from = first + piece.start.saturating_sub(rate as usize * if kind == Kind::Clicks { 1 } else { 10 }).saturating_sub(first) / 65536 * 65536;
+        }
         let to = (piece.end + rate as usize / 3).min(len);
         let whole = *part == (0..len);
-        let (mut new, note) = context(s, part, cut(from..to), kind, v, w, whole)?;
+        let (mut new, note) = context(s, part, cut(from..to), kind, v, w, whole, known)?;
         for (c, d) in new.iter_mut().zip(&s.ch) {
             c.truncate(piece.end - from);
             c.drain(..piece.start - from);
@@ -124,7 +139,63 @@ fn work(s: &Sound, part: &Range<usize>, piece: &Range<usize>, kind: Kind, v: &[f
 
 /// The whole effect: the new sound and where the changed stretch lies in it.
 pub fn apply(s: &Sound, part: Range<usize>, kind: Kind, v: &[f32], p: &Progress) -> Result<(Sound, Range<usize>, String), String> {
-    let o = work(s, &part, &part, kind, v, p)?;
+    // 120 MB in one go.
+    apply_in(s, part, kind, v, p, 30_000_000 / s.ch.len().max(1))
+}
+
+/// For long sounds: piece by piece straight to its place, so that the memory need not hold all of it. Only where the length stays
+/// and a piece does not depend on what lies far away.
+fn in_pieces(s: &Sound, part: &Range<usize>, kind: Kind, v: &[f32], p: &Progress, size: usize) -> Result<(Vec<Channel>, String), String> {
+    let known = Known { pieces: true, ..Known::default() };
+    let soft = s.rate as usize / 200;
+    let count = part.len().div_ceil(size);
+    let mut to: Vec<Maker> = s.ch.iter().map(|c| { let mut m = Maker::new(s.len()); m.add(&c.data[..part.start]); m }).collect();
+    // The last moment of every piece waits for the next one, which begins that much earlier.
+    let mut wait: Many = vec![];
+    let mut note = String::new();
+    for i in 0..count {
+        let (a, b) = (part.start + i * size, (part.start + (i + 1) * size).min(part.end));
+        let w = Way { p, from: i as f32 / count as f32, to: (i + 1) as f32 / count as f32 };
+        w.at(0.0)?;
+        let early = soft.min(a - part.start);
+        let o = work(s, part, &(a - early..b), kind, v, &known, w)?;
+        for (c, mut d) in o.new.into_iter().enumerate() {
+            if let Some(old) = wait.get(c) {
+                for (k, (n, o)) in d.iter_mut().zip(old).enumerate() {
+                    let x = (k as f32 + 0.5) / early as f32;
+                    *n = *n * x + o * (1.0 - x);
+                }
+            }
+            let keep = if i + 1 < count { d.split_off(d.len().saturating_sub(soft)) } else { vec![] };
+            to[c].add(&d);
+            if wait.len() <= c { wait.push(keep) } else { wait[c] = keep }
+        }
+        note = o.note;
+    }
+    Ok((to.into_iter().zip(&s.ch).map(|(mut m, c)| { m.add(&c.data[part.end..]); m.done() }).collect(), note))
+}
+
+fn apply_in(s: &Sound, part: Range<usize>, kind: Kind, v: &[f32], p: &Progress, size: usize) -> Result<(Sound, Range<usize>, String), String> {
+    use Kind::*;
+    let mut kind = kind;
+    let mut v = v.to_vec();
+    // The last piece must not be a tiny rest.
+    if part.len() > size + size / 2 && matches!(kind, Volume | Level | FadeIn | FadeOut | Silence | Reverse | Swap | Hiss | Hum | Clicks | Equalizer | Compressor | Limiter | Gate | NoVoice) {
+        if kind == Level {
+            // The loudest point is looked for only once.
+            let top = s.ch.iter().flat_map(|c| &c.data[part.clone()]).fold(0f32, |m, x| m.max(x.abs()));
+            if top < 1e-6 {
+                return Err("This part is silent: there is nothing to make louder.".into());
+            }
+            (kind, v) = (Volume, vec![v[0] - 20.0 * top.log10()]);
+        }
+        let (ch, note) = in_pieces(s, &part, kind, &v, p, size)?;
+        let new = Sound { ch, ..s.clone() };
+        let note = warned(note, s, &new, &part, &part);
+        return Ok((new, part, note));
+    }
+    let v = &v[..];
+    let o = work(s, &part, &part, kind, v, &Known::default(), Way { p, from: 0.0, to: 1.0 })?;
     let end = part.start + o.new.first().map_or(0, Vec::len);
     // Markers inside move along when the stretch becomes longer or shorter.
     let k = (end - part.start) as f64 / part.len().max(1) as f64;
@@ -139,40 +210,52 @@ pub fn apply(s: &Sound, part: Range<usize>, kind: Kind, v: &[f32], p: &Progress)
         }).collect();
         new = Sound { tags: s.tags.clone(), marks: new.marks.clone(), ..Sound::new(s.rate, ch) };
     }
-    let mut note = o.note;
-    let top = new.loudest(part.start..end);
+    let note = warned(o.note, s, &new, &part, &(part.start..end));
+    Ok((new, part.start..end, note))
+}
+
+fn warned(mut note: String, s: &Sound, new: &Sound, part: &Range<usize>, now: &Range<usize>) -> String {
+    let top = new.loudest(now.clone());
     if top > 1.0 && top > s.loudest(part.clone()) + 0.001 {
         note += " Some moments are now louder than speakers can play: use \"Best loudness\" or \"Stop distortion\".";
     }
-    Ok((new, part.start..end, note.trim().into()))
+    note.trim().into()
 }
 
 /// A short piece for listening, with what rings on after it.
 pub fn trial(s: &Sound, part: Range<usize>, piece: Range<usize>, kind: Kind, v: &[f32], p: &Progress) -> Result<(Sound, String), String> {
-    let mut o = work(s, &part, &piece, kind, v, p)?;
+    let mut o = work(s, &part, &piece, kind, v, &Known::default(), Way { p, from: 0.0, to: 1.0 })?;
     for (c, t) in o.new.iter_mut().zip(&o.tail) {
         c.extend(&t[..t.len().min(s.rate as usize * 4)]);
     }
     Ok((Sound::new(s.rate, o.new), o.note))
 }
 
-fn context(s: &Sound, part: &Range<usize>, mut x: Many, kind: Kind, v: &[f32], w: Way, whole: bool) -> Result<(Many, String), String> {
+fn context(s: &Sound, part: &Range<usize>, mut x: Many, kind: Kind, v: &[f32], w: Way, whole: bool, known: &Known) -> Result<(Many, String), String> {
     let rate = s.rate;
     let mut note = String::new();
     match kind {
         Kind::Hiss => {
-            let noise = learn(s, part, w.part(0.0, 0.2))?;
-            hiss(&mut x, rate, &noise, v[0], v[1], v[2], w.part(0.2, 1.0))?;
+            if known.noise.get().is_none() {
+                let _ = known.noise.set(learn(s, part, w.part(0.0, 0.2))?);
+            }
+            hiss(&mut x, rate, known.noise.get().unwrap(), v[0], v[1], v[2], w.part(0.2, 1.0))?;
         }
         Kind::Hum => {
-            let found = find_hum(s, part, v[0] as f64, w.part(0.0, 0.5))?;
+            if known.hum.get().is_none() {
+                let _ = known.hum.set(find_hum(s, part, v[0] as f64, w.part(0.0, 0.5))?);
+            }
+            let found = *known.hum.get().unwrap();
             note = match found {
                 Some(f) => format!("The humming lies at {f:.2} Hz."),
                 None => "No clear humming was found, so the usual place was cleaned.".into(),
             };
             hum(&mut x, rate, found.unwrap_or(v[0] as f64), if found.is_some() { 1.5 } else { 3.0 }, v[1].round() as usize, v[2], w.part(0.5, 1.0))?;
         }
-        Kind::Clicks => note = clicks_note(clicks(&mut x, rate, v[0], v[1], w)?),
+        Kind::Clicks => {
+            known.clicks.set(known.clicks.get() + clicks(&mut x, rate, v[0], v[1], w)?);
+            note = clicks_note(known.clicks.get());
+        }
         Kind::Equalizer => equalizer(&mut x, rate, v, w)?,
         Kind::Compressor => compressor(&mut x, rate, v, w)?,
         Kind::Limiter => limiter(&mut x, rate, from_db(v[0]), v[1], w)?,
@@ -225,7 +308,7 @@ fn context(s: &Sound, part: &Range<usize>, mut x: Many, kind: Kind, v: &[f32], w
             crate::ai::rescue(&mut x, rate, v[0], &|k| first.at(k))?;
             if v[1] > 0.0 {
                 let clean = Sound::new(rate, x.clone());
-                return context(&clean, &(0..clean.len()), x, Kind::Voice, &v[1..], w.part(0.8, 1.0), whole);
+                return context(&clean, &(0..clean.len()), x, Kind::Voice, &v[1..], w.part(0.8, 1.0), whole, &Known::default());
             }
         }
         _ => unreachable!("not one of the wide effects"),
@@ -1423,5 +1506,23 @@ mod tests {
         let p = Progress::default();
         p.cancel.store(true, Relaxed);
         assert_eq!(apply(s, 0..s.len(), Kind::Hiss, &[14.0, 6.0, 3.0], &p).err(), Some(String::new()));
+    }
+    #[test]
+    fn long_sounds_in_pieces_sound_the_same() {
+        let s = Sound { ..crate::sound::demo(40.0) };
+        let part = 30_000..s.len() - 20_000;
+        for e in effects::ALL.iter().filter(|e| !e.ai && !matches!(e.kind, Kind::Speed | Kind::Pitch | Kind::Restore | Kind::Voice | Kind::Echo | Kind::Room)) {
+            let mut v: Vec<f32> = e.knobs.iter().map(|k| k.start).collect();
+            if e.kind == Kind::Equalizer {
+                v[1] = 6.0;
+            }
+            let (a, _, n) = apply_in(&s, part.clone(), e.kind, &v, &Progress::default(), usize::MAX / 2).unwrap();
+            let (b, _, m) = apply_in(&s, part.clone(), e.kind, &v, &Progress::default(), 500_000).unwrap();
+            assert_eq!((a.len(), b.len()), (s.len(), s.len()));
+            let off: Vec<f32> = a.ch.iter().zip(&b.ch).flat_map(|(a, b)| a.data.iter().zip(b.data.iter()).map(|(a, b)| a - b)).collect();
+            let worst = off.iter().fold(0f32, |m, v| m.max(v.abs()));
+            println!("{}: worst {worst:.1e}, {n} / {m}", e.name);
+            assert!(worst < 1e-3, "{}: {worst}", e.name);
+        }
     }
 }
