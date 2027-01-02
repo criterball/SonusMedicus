@@ -26,10 +26,12 @@ pub struct Way {
     pub soft: bool,
     pub gap: f32,
     pub quiet: f32,
+    /// The number in the file name has at least so many digits; 0: as many as the highest number needs, two at least.
+    pub digits: usize,
 }
 impl Default for Way {
     fn default() -> Self {
-        Way { name: NAMES[0].1.into(), folder: None, soft: true, gap: 2.0, quiet: -40.0 }
+        Way { name: NAMES[0].1.into(), folder: None, soft: true, gap: 2.0, quiet: -40.0, digits: 0 }
     }
 }
 
@@ -46,6 +48,8 @@ pub struct Work {
     album: String,
     year: String,
     genre: String,
+    /// Number of the first song; None: 1.
+    start: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
@@ -71,10 +75,15 @@ pub struct Split {
     pub list: Vec<Piece>,
     /// Artist, album, year, kind and cover of all.
     pub all: Tags,
+    /// Number of the first song.
+    pub start: usize,
     chosen: usize,
     look: Look,
     drag: Option<(usize, bool)>,
     player: Option<(Player, usize)>,
+    /// Which button started what is heard now: its row (None: the one below the picture), whether only the last seconds, and
+    /// how many rows there were.
+    pub heard: Option<(Option<usize>, bool, usize)>,
     pub note: String,
     lines: String,
     /// The list before the user did anything.
@@ -88,7 +97,7 @@ pub enum Want { Nothing, Folder, Save, Open, Close, Project }
 impl Split {
     pub fn new(id: usize, sound: &Sound, way: &Way, old: Option<&Work>) -> Split {
         let all = Tags { title: String::new(), track: String::new(), ..(*sound.tags).clone() };
-        let mut s = Split { id, loud: live::loudnesses(sound), list: vec![], all, chosen: 0, look: Look::all(sound.len()), sound: sound.clone(), drag: None, player: None, note: String::new(), lines: String::new(), first: Work::default() };
+        let mut s = Split { id, loud: live::loudnesses(sound), list: vec![], all, start: 1, chosen: 0, look: Look::all(sound.len()), sound: sound.clone(), drag: None, player: None, heard: None, note: String::new(), lines: String::new(), first: Work::default() };
         // The user's own markers know better than any silence.
         if s.sound.marks.is_empty() { s.by_silence(way) } else { s.by_marks() }
         s.first = s.work();
@@ -97,7 +106,7 @@ impl Split {
     }
     pub fn work(&self) -> Work {
         let a = &self.all;
-        Work { len: self.sound.len(), list: self.list.clone(), artist: a.artist.clone(), album: a.album.clone(), year: a.year.clone(), genre: a.genre.clone() }
+        Work { len: self.sound.len(), list: self.list.clone(), artist: a.artist.clone(), album: a.album.clone(), year: a.year.clone(), genre: a.genre.clone(), start: (self.start != 1).then_some(self.start) }
     }
     /// The list, if the user has done anything with it.
     pub fn touched(&self) -> Option<Work> {
@@ -115,6 +124,7 @@ impl Split {
         list.retain(|p| p.at.start < p.at.end);
         if !list.is_empty() { self.list = list }
         (self.all.artist, self.all.album, self.all.year, self.all.genre) = (w.artist.clone(), w.album.clone(), w.year.clone(), w.genre.clone());
+        self.start = w.start.unwrap_or(1);
         if w.len != len {
             self.note = "The sound has become longer or shorter since you made this list. Please check where each song begins and ends.".into();
         }
@@ -169,13 +179,17 @@ impl Split {
     }
     /// The pieces that are wanted: with their labels.
     pub fn labels(&self) -> Vec<(Range<usize>, Tags)> {
-        self.list.iter().filter(|p| p.keep).enumerate().map(|(i, p)| {
+        self.list.iter().filter(|p| p.keep).zip(self.start..).map(|(p, n)| {
             let or = |a: &str, b: &str| if a.trim().is_empty() { b.trim().to_string() } else { a.trim().to_string() };
-            (p.at.clone(), Tags { title: or(&p.title, &format!("Part {}", i + 1)), artist: or(&p.artist, &self.all.artist), track: (i + 1).to_string(), ..self.all.clone() })
+            (p.at.clone(), Tags { title: or(&p.title, &format!("Part {n}")), artist: or(&p.artist, &self.all.artist), track: n.to_string(), ..self.all.clone() })
         }).collect()
     }
-    fn listen(&mut self, r: Range<usize>, volume: f32, silent: bool) {
-        self.player = None;
+    fn stop(&mut self) {
+        (self.player, self.heard) = (None, None);
+    }
+    fn listen(&mut self, r: Range<usize>, (row, last): (Option<usize>, bool), volume: f32, silent: bool) {
+        self.stop();
+        self.heard = Some((row, last, self.list.len()));
         if silent {
             return;
         }
@@ -184,7 +198,7 @@ impl Split {
         s.start_at(r.start);
         match Player::start(self.sound.clone(), s) {
             Ok(p) => self.player = Some((p, r.end)),
-            Err(e) => self.note = e,
+            Err(e) => (self.note, self.heard) = (e, None),
         }
     }
 }
@@ -212,10 +226,17 @@ pub fn safe(name: &str) -> String {
     if s.is_empty() { "Untitled".into() } else if device { format!("_{s}") } else { s }
 }
 
+/// The file names of all pieces.
+pub fn file_names(way: &Way, list: &[(Range<usize>, Tags)]) -> Vec<String> {
+    let most = list.iter().map(|l| l.1.track.len()).max().unwrap_or(0);
+    let digits = if way.digits == 0 { most.max(2) } else { way.digits };
+    list.iter().map(|l| file_name(&way.name, &l.1, digits)).collect()
+}
+
 /// The file name for these labels. A part in which everything is unknown is left out with its dash.
-pub fn file_name(pattern: &str, t: &Tags, of: usize) -> String {
+fn file_name(pattern: &str, t: &Tags, digits: usize) -> String {
     let n = t.track.parse().unwrap_or(0usize);
-    let number = if of > 99 { format!("{n:03}") } else { format!("{n:02}") };
+    let number = format!("{n:0digits$}");
     let fields = [("{number}", number.as_str()), ("{title}", &t.title), ("{artist}", &t.artist), ("{album}", &t.album), ("{year}", &t.year)];
     let parts: Vec<String> = pattern.split(" - ").filter(|p| {
         let mut has = fields.iter().filter(|f| p.contains(f.0)).peekable();
@@ -268,7 +289,7 @@ pub fn save_all(s: &Sound, list: &[(Range<usize>, Tags)], way: &Way, folder: &Pa
     if !folder.is_dir() {
         return Err(format!("This folder is not there: {}. Choose another one.", folder.display()));
     }
-    let names: Vec<String> = list.iter().map(|l| file_name(&way.name, &l.1, list.len())).collect();
+    let names = file_names(way, list);
     let to = paths(folder, &names, end);
     let each: Vec<Progress> = list.iter().map(|_| Progress::default()).collect();
     let (next, good, bad) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(vec![]));
@@ -313,7 +334,7 @@ pub fn show(ui: &mut Ui, p: &Palette, w: &WaveColors, s: &mut Split, way: &mut W
     let rate = s.sound.rate as usize;
     let head = |ui: &mut Ui, t: &str| ui.label(RichText::new(t).font(semibold(14.0)).color(p.accent));
     if s.player.as_ref().is_some_and(|(pl, end)| pl.s.at() >= *end) {
-        s.player = None;
+        s.stop();
     }
     let playing = s.player.as_ref().map(|(pl, _)| pl.s.at());
     if playing.is_some() {
@@ -336,10 +357,10 @@ pub fn show(ui: &mut Ui, p: &Palette, w: &WaveColors, s: &mut Split, way: &mut W
     if let Some(i) = picture::pieces(ui, area, &s.sound, &mut s.look, &mut at, s.chosen, &mut s.drag, playing, w) { s.chosen = i }
     s.list.iter_mut().zip(at).for_each(|(l, a)| l.at = a.0);
     ui.horizontal(|ui| {
-        if s.player.is_some() {
-            if ui.button(format!("{}  Stop", icons::STOP)).clicked() { s.player = None }
+        if s.heard.is_some() {
+            if ui.button(format!("{}  Stop", icons::STOP)).clicked() { s.stop() }
         } else if ui.button(format!("{}  Play from the yellow line", icons::PLAY)).clicked() {
-            s.listen(s.look.cursor..s.sound.len(), volume, silent);
+            s.listen(s.look.cursor..s.sound.len(), (None, false), volume, silent);
         }
         ui.separator();
         let (mid, len) = (s.look.cursor as f64, s.sound.len());
@@ -362,10 +383,11 @@ pub fn show(ui: &mut Ui, p: &Palette, w: &WaveColors, s: &mut Split, way: &mut W
         }
     });
     let labels = s.labels();
-    let names: Vec<String> = labels.iter().map(|l| file_name(&way.name, &l.1, labels.len())).collect();
-    let (mut join, mut listen, mut show_it) = (None, None, None);
+    let names = file_names(way, &labels);
+    let (mut join, mut listen, mut show_it, mut stop) = (None, None, None, false);
     let many = s.list.len();
-    let artist = s.all.artist.clone();
+    let heard = s.heard;
+    let (artist, start) = (s.all.artist.clone(), s.start);
     let mut number = 0;
     let weak = |t: String| RichText::new(t).color(p.text_muted.gamma_multiply(0.7));
     egui::ScrollArea::horizontal().id_salt("pieces").show(ui, |ui| egui::Grid::new("pieces").num_columns(8).striped(true).spacing(vec2(8.0, 5.0)).show(ui, |ui| {
@@ -381,12 +403,21 @@ pub fn show(ui: &mut Ui, p: &Palette, w: &WaveColors, s: &mut Split, way: &mut W
             let time = |v: &mut f64, r: std::ops::RangeInclusive<f64>, ui: &mut Ui| ui.add(egui::DragValue::new(v).range(r).speed(0.05).custom_formatter(|v, _| picture::clock(v, 1)).custom_parser(|t| t.trim().split(':').try_fold(0.0, |s, p| p.trim().replace(',', ".").parse::<f64>().ok().map(|p| s * 60.0 + p)))).on_hover_text("Drag, or click and type minutes:seconds").changed();
             if time(&mut a, 0.0..=b - 0.1, ui) { l.at.start = (a * rate as f64) as usize }
             if time(&mut b, a + 0.1..=sec(s.sound.len()), ui) { l.at.end = ((b * rate as f64) as usize).min(s.sound.len()) }
-            ui.add(egui::TextEdit::singleline(&mut l.title).min_size(vec2(200.0, 0.0)).desired_width(200.0).hint_text(weak(format!("Part {}", number + 1))));
+            ui.add(egui::TextEdit::singleline(&mut l.title).min_size(vec2(200.0, 0.0)).desired_width(200.0).hint_text(weak(format!("Part {}", start + number))));
             ui.add(egui::TextEdit::singleline(&mut l.artist).min_size(vec2(130.0, 0.0)).desired_width(130.0).hint_text(weak(artist.clone())));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                if ui.button(icons::PLAY).on_hover_text("Listen to it").clicked() { listen = Some(l.at.clone()); s.chosen = i }
-                if ui.button(icons::TO_END).on_hover_text("Listen to its last four seconds").clicked() { listen = Some(l.at.end.saturating_sub(rate * 4).max(l.at.start)..l.at.end); s.chosen = i }
+                // The same button starts and stops.
+                for (last, icon, what) in [(false, icons::PLAY, "Listen to it"), (true, icons::TO_END, "Listen to its last four seconds")] {
+                    let on = heard == Some((Some(i), last, many));
+                    let b = ui.button(if on { icons::STOP } else { icon }).on_hover_text(if on { "Stop" } else { what });
+                    if cfg!(test) && i == 1 { ui.data_mut(|d| d.insert_temp(egui::Id::new(("listen at", last)), b.rect)) }
+                    if b.clicked() {
+                        let from = if last { l.at.end.saturating_sub(rate * 4).max(l.at.start) } else { l.at.start };
+                        if on { stop = true } else { listen = Some((from..l.at.end, (Some(i), last))) }
+                        s.chosen = i;
+                    }
+                }
                 if ui.add_enabled(i + 1 < many, egui::Button::new(icons::PLUS)).on_hover_text("Join it with the next one").clicked() { join = Some(i) }
             });
             if l.keep {
@@ -399,7 +430,8 @@ pub fn show(ui: &mut Ui, p: &Palette, w: &WaveColors, s: &mut Split, way: &mut W
         }
     }));
     if let Some(i) = join { s.join(i) }
-    if let Some(r) = listen { s.look.cursor = r.start; s.listen(r, volume, silent) }
+    if stop { s.stop() }
+    if let Some((r, who)) = listen { s.look.cursor = r.start; s.listen(r, who, volume, silent) }
     if let Some(i) = show_it {
         s.chosen = i;
         let (r, len) = (s.list[i].at.clone(), s.sound.len());
@@ -425,6 +457,21 @@ pub fn show(ui: &mut Ui, p: &Palette, w: &WaveColors, s: &mut Split, way: &mut W
         ui.add(egui::TextEdit::singleline(&mut way.name).desired_width(300.0));
         ui.label(RichText::new("{number} {title} {artist} {album} {year}").font(reg(11.5)).color(p.text_muted));
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Number of the first song:");
+        let b = ui.add(egui::DragValue::new(&mut s.start).range(0..=99_999).speed(0.1)).on_hover_text("Click and type, or drag. The others follow. Use it when an album goes on, for example on its second side");
+        if cfg!(test) { ui.data_mut(|d| d.insert_temp(egui::Id::new("first number"), b.rect)) }
+        ui.separator();
+        ui.label("Written as:");
+        for (n, t, what) in [(0, "automatic", "As many digits as the highest number needs, two at least"), (1, "1", "Without zeros in front"), (2, "01", "For up to 99 songs"), (3, "001", "For up to 999 songs. Players that sort by letters keep the right order"), (4, "0001", "For up to 9999 songs")] {
+            let b = ui.add(egui::Button::selectable(way.digits == n, t)).on_hover_text(what);
+            if cfg!(test) && n == 3 { ui.data_mut(|d| d.insert_temp(egui::Id::new("three digits"), b.rect)) }
+            if b.clicked() { way.digits = n }
+        }
+    });
+    if !way.name.contains("{number}") {
+        ui.label(RichText::new("The file names have no number at the moment: choose one with 01, or write {number}.").font(reg(11.5)).color(p.text_muted));
+    }
     file_options(ui);
     ui.checkbox(&mut way.soft, "Soft start and end of each piece").on_hover_text("A hundredth of a second, so that no cut makes a click. Take the tick away for music that runs on without a pause from one piece to the next");
     ui.horizontal(|ui| {
@@ -461,12 +508,32 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(file_name("{number} - {artist} - {title}", &t("Blue Sky", "Ann", "3"), 12), "03 - Ann - Blue Sky");
-        assert_eq!(file_name("{number} - {artist} - {title}", &t("Blue Sky", " ", "3"), 120), "003 - Blue Sky");
+        assert_eq!(file_name("{number} - {artist} - {title}", &t("Blue Sky", "Ann", "3"), 2), "03 - Ann - Blue Sky");
+        assert_eq!(file_name("{number} - {artist} - {title}", &t("Blue Sky", " ", "3"), 3), "003 - Blue Sky");
         assert_eq!(file_name("Live - {title}", &t("What? {artist} AC/DC: \"x\"", "Ann", "1"), 1), "Live - What_ {artist} AC-DC- 'x'");
         assert_eq!([safe("con"), safe("COM1.x"), safe(" a.. "), safe("Konzert")], ["_con", "_COM1.x", "a", "Konzert"]);
         assert_eq!((safe("???"), safe(" . ")), ("___".into(), "Untitled".into()));
         assert_eq!(["3. Song", "03 - Song", "99 Balloons", "7-Eleven", "1999", "12) Song"].map(without_number), ["Song", "Song", "99 Balloons", "7-Eleven", "1999", "Song"]);
+    }
+    #[test]
+    fn numbers_as_wished() {
+        let mut s = Split::new(1, &music(), &Way::default(), None);
+        let names = |s: &Split, digits| file_names(&Way { digits, name: "{number}".into(), ..Way::default() }, &s.labels());
+        assert_eq!((names(&s, 0), names(&s, 1), names(&s, 3)), (["01", "02", "03"].map(String::from).to_vec(), ["1", "2", "3"].map(String::from).to_vec(), ["001", "002", "003"].map(String::from).to_vec()));
+        assert_eq!(s.touched(), None);
+        s.start = 98;
+        // One that is left out takes no number; the highest decides how many digits all have.
+        assert_eq!((names(&s, 0), names(&s, 2), names(&s, 4)), (["098", "099", "100"].map(String::from).to_vec(), ["98", "99", "100"].map(String::from).to_vec(), ["0098", "0099", "0100"].map(String::from).to_vec()));
+        s.list[1].keep = false;
+        assert_eq!(names(&s, 0), ["98", "99"]);
+        let l = s.labels();
+        assert_eq!((l[1].1.track.as_str(), l[1].1.title.as_str()), ("99", "Part 99"));
+        // It is kept with the list, also in a project; older lists begin with 1.
+        let w = s.touched().unwrap();
+        let w: Work = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(Split::new(1, &music(), &Way::default(), Some(&w)).start, 98);
+        assert_eq!(serde_json::from_str::<Work>("{}").unwrap().start, None);
+        assert_eq!(serde_json::from_str::<Way>("{}").unwrap().digits, 0);
     }
     #[test]
     fn cutting_and_joining() {

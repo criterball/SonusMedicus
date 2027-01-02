@@ -242,14 +242,8 @@ pub fn songs_in(loud: &[f32], len: usize, rate: u32, quiet: f32, gap: f32) -> Ve
 }
 
 fn process(s: &Sound, room: Option<&Sound>, o: &Options, louder: bool) -> Sound {
-    let cleaned;
-    let mut s = s;
-    if o.noise > 0.0 {
-        let mut ch: Vec<Vec<f32>> = s.ch.iter().map(|c| c.data.to_vec()).collect();
-        fx::clean(&mut ch, s, room, o.noise);
-        cleaned = Sound { marks: s.marks.clone(), ..Sound::new(s.rate, ch) };
-        s = &cleaned;
-    }
+    let cleaned = if o.noise > 0.0 { fx::clean(s, room, o.noise) } else { s.clone() };
+    let s = &cleaned;
     let hum = if o.hum { fx::where_it_hums(s, o.mains as f64) } else { None };
     let mut live = Live::new(o, s.rate, hum);
     let n = s.ch.len().min(2);
@@ -258,15 +252,10 @@ fn process(s: &Sound, room: Option<&Sound>, o: &Options, louder: bool) -> Sound 
         live.run(&mut x);
         (0..n).for_each(|c| to(c, &mut x.iter().map(|v| v[c])));
     };
-    if !o.limit && !louder {
-        let mut ch: Vec<Maker> = (0..n).map(|_| Maker::new(s.len())).collect();
-        run(&mut |c, x| ch[c].add_each(x));
-        return Sound { ch: ch.into_iter().map(Maker::done).collect(), marks: s.marks.clone(), ..Sound::new(s.rate, vec![]) };
-    }
-    let mut ch = vec![Vec::with_capacity(s.len()); n];
-    run(&mut |c, x| ch[c].extend(x));
-    fx::limit(&mut ch, s.rate, from_db(-1.0));
-    Sound { marks: s.marks.clone(), ..Sound::new(s.rate, ch) }
+    let mut ch: Vec<Maker> = (0..n).map(|_| Maker::new(s.len())).collect();
+    run(&mut |c, x| ch[c].add_each(x));
+    let new = Sound { ch: ch.into_iter().map(Maker::done).collect(), marks: s.marks.clone(), ..Sound::new(s.rate, vec![]) };
+    if o.limit || louder { fx::limit(&new, -1.0) } else { new }
 }
 
 /// One finished sound of a recording.

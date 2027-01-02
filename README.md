@@ -5,7 +5,7 @@ Free software, GNU GPL version 3 or later. Written in Rust. For Windows 10 and 1
 
 ![The window with a made-up song](docs/screenshots/simple.png)
 
-> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.9.0), shared as it
+> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.9.1), shared as it
 > is, without any warranty and without support. Keep a backup of every recording and file that matters to you, and work on copies.
 > Mind your ears and your speakers: start quietly.
 
@@ -52,6 +52,7 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 - **Split into songs** (File menu): a long recording becomes many files. Pieces come from the pauses, from your markers, or from your
   own cuts; drag their edges, listen, give each a title (or paste the whole list), choose the form of the file names and the folder,
   and all are saved at once with title, artist, album, year and number inside. Files that are already there are never replaced.
+  You choose the number of the first song and how many digits it has (1, 01, 001, 0001), so that every player sorts the files correctly.
 - **AI tools**, optional and off until you allow them: *Split singer and music* (two sounds, or singer, drums, bass and the rest) and
   *Rescue a bad voice recording* (a voice out of traffic, wind or a noisy room). They run on your own processor; no sound leaves the
   computer. Each model is downloaded only when you press its button, which shows its size and source (166 MB and 8 MB); it lies in

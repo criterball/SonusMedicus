@@ -4,8 +4,9 @@
 //! Voice: DeepFilterNet 3 by Hendrik Schröter and others (MIT or Apache 2.0, model included).
 //! Singer and music: Hybrid Transformer Demucs by Meta (MIT), as ONNX file by StemSplitio (MIT).
 
+use crate::big::Maker;
 use crate::files::Progress;
-use crate::sound::Sound;
+use crate::sound::{Channel, Sound};
 use rten::{Model, NodeId, Value};
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView};
@@ -297,6 +298,41 @@ const NAMES: [&str; 4] = ["Drums", "Bass", "Other instruments", "Singer"];
 #[derive(Clone, Copy, PartialEq)]
 pub enum Split { SingerAndMusic, All, Music, Singer }
 
+/// Lays the pieces of the model over each other: each one runs softly into the next one for a quarter of its length. `model`
+/// gets where a piece begins and how much is done after it, and gives four parts with two channels, or nothing for silence.
+fn lay(len: usize, n: usize, wanted: &[usize], mut model: impl FnMut(usize, f32) -> Result<Option<Vec<f32>>, String>) -> Result<Vec<Vec<Channel>>, String> {
+    let mut to: Vec<Vec<Maker>> = wanted.iter().map(|_| (0..n).map(|_| Maker::new(len)).collect()).collect();
+    // Only what the next piece still adds to stays here.
+    let mut out = vec![vec![vec![0f32; PIECE]; n]; wanted.len()];
+    let mut sum = vec![0f32; PIECE];
+    let over = PIECE / 4;
+    let hop = PIECE - over;
+    let count = len.saturating_sub(over).div_ceil(hop).max(1);
+    for i in 0..count {
+        let from = i * hop;
+        let y = model(from, (i + 1) as f32 / count as f32)?;
+        for k in 0..PIECE.min(len - from) {
+            let w = ((k.min(PIECE - 1 - k) + 1) as f32 / over as f32).min(1.0);
+            sum[k] += w;
+            if let Some(y) = &y {
+                let v = NdTensorView::from_data([4, 2, PIECE], &y[..]);
+                for (to, part) in out.iter_mut().zip(wanted) {
+                    if n == 1 { to[0][k] += w * (v[[*part, 0, k]] + v[[*part, 1, k]]) / 2.0 } else { (0..2).for_each(|c| to[c][k] += w * v[[*part, c, k]]) }
+                }
+            }
+        }
+        let ready = if i + 1 < count { hop } else { len - from };
+        for (o, m) in out.iter_mut().flatten().zip(to.iter_mut().flatten()) {
+            m.add_each(o[..ready].iter().zip(&sum).map(|(v, w)| v / w));
+            o.copy_within(ready.., 0);
+            o[PIECE - ready..].fill(0.0);
+        }
+        sum.copy_within(ready.., 0);
+        sum[PIECE - ready..].fill(0.0);
+    }
+    Ok(to.into_iter().map(|c| c.into_iter().map(Maker::done).collect()).collect())
+}
+
 pub fn split(s: &Sound, what: Split, p: &Progress) -> Result<Vec<(String, Sound)>, String> {
     let tell = |k: f32| {
         p.done.store((k * 999.0) as u32 + 1, Relaxed);
@@ -311,37 +347,20 @@ pub fn split(s: &Sound, what: Split, p: &Progress) -> Result<Vec<(String, Sound)
     let x = s.in_channels(2).at_rate(44100);
     let len = x.len();
     let wanted: &[usize] = if what == Split::All { &[0, 1, 2, 3] } else { &[3] };
-    let mut out = vec![vec![vec![0f32; len]; n]; wanted.len()];
-    let mut sum = vec![0f32; len];
-    // Each piece runs softly into the next one for a quarter of its length.
-    let over = PIECE / 4;
-    let hop = PIECE - over;
-    let count = len.saturating_sub(over).div_ceil(hop).max(1);
-    for i in 0..count {
-        let from = i * hop;
+    let parts = lay(len, n, wanted, |from, k| {
         let piece = NdTensor::<f32, 3>::from_fn([1, 2, PIECE], |[_, c, k]| x.ch[c].data.get(from + k).copied().unwrap_or(0.0));
         let silent = piece.iter().all(|v| v.abs() < 1e-5);
         let y = if silent { None } else { Some(floats(run(&m, vec![("mix", piece.into())], &["stems"])?.remove(0))?) };
         if y.as_ref().is_some_and(|y| y.0 != [1, 4, 2, PIECE]) {
             return Err("The AI model gave something unexpected.".into());
         }
-        for k in 0..PIECE.min(len - from) {
-            let w = ((k.min(PIECE - 1 - k) + 1) as f32 / over as f32).min(1.0);
-            sum[from + k] += w;
-            if let Some((_, y)) = &y {
-                let v = NdTensorView::from_data([4, 2, PIECE], &y[..]);
-                for (to, part) in out.iter_mut().zip(wanted) {
-                    if n == 1 { to[0][from + k] += w * (v[[*part, 0, k]] + v[[*part, 1, k]]) / 2.0 } else { (0..2).for_each(|c| to[c][from + k] += w * v[[*part, c, k]]) }
-                }
-            }
-        }
-        tell(0.01 + 0.95 * (i + 1) as f32 / count as f32)?;
-    }
-    let mut parts: Vec<Sound> = out.into_iter().map(|ch| {
-        let ch = ch.into_iter().map(|c| c.iter().zip(&sum).map(|(v, w)| v / w).collect()).collect();
-        let back = Sound::new(44100, ch).at_rate(s.rate);
-        let ch = back.ch.iter().map(|c| { let mut c = c.data.to_vec(); c.resize(s.len(), 0.0); c }).collect();
-        Sound { marks: s.marks.clone(), ..Sound::new(s.rate, ch) }
+        tell(0.01 + 0.95 * k)?;
+        Ok(y.map(|y| y.1))
+    })?;
+    let mut parts: Vec<Sound> = parts.into_iter().map(|ch| {
+        let back = Sound { ch, ..Sound::new(44100, vec![]) }.at_rate(s.rate);
+        let ch = back.ch.iter().map(|c| { let m = s.len().min(c.data.len()); Channel::joined(&[&c.data[..m], &vec![0.0; s.len() - m]]) }).collect();
+        Sound { marks: s.marks.clone(), ch, ..Sound::new(s.rate, vec![]) }
     }).collect();
     tell(0.98)?;
     if what == Split::All {
@@ -349,7 +368,7 @@ pub fn split(s: &Sound, what: Split, p: &Progress) -> Result<Vec<(String, Sound)
     }
     let singer = parts.remove(0);
     // The music is what is left: both together are exactly the old sound.
-    let music = || Sound { marks: s.marks.clone(), ..Sound::new(s.rate, s.ch.iter().zip(&singer.ch).map(|(a, b)| a.data.iter().zip(b.data.iter()).map(|(a, b)| a - b).collect()).collect()) };
+    let music = || Sound { marks: s.marks.clone(), ch: s.ch.iter().zip(&singer.ch).map(|(a, b)| { let mut m = Maker::new(s.len()); m.add_each(a.data.iter().zip(b.data.iter()).map(|(a, b)| a - b)); m.done() }).collect(), ..Sound::new(s.rate, vec![]) };
     Ok(match what {
         Split::Music => vec![("Music".into(), music())],
         Split::Singer => vec![("Singer".into(), singer)],
@@ -367,6 +386,15 @@ mod tests {
         // From the makers' own list for 48000 Hz.
         assert_eq!(b[..12], [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]);
         assert!(b.windows(2).skip(12).all(|w| w[1] + 1 >= w[0]));
+    }
+    #[test]
+    fn pieces_of_a_song_fit_together() {
+        for (len, n) in [(1000, 1), (PIECE, 2), (PIECE * 3 + 777, 2), (PIECE * 2, 1)] {
+            let v = |i: usize| ((i % 1000) as f32 - 500.0) / 700.0;
+            let l = lay(len, n, &[0, 3], |from, _| Ok(Some((0..8).flat_map(|c| (0..PIECE).map(move |k| if from + k < len { v(from + k) * (c / 2 + 1) as f32 } else { 0.0 })).collect()))).unwrap();
+            assert_eq!((l.len(), l[0].len(), l[1][0].data.len()), (2, n, len));
+            assert!((0..len).all(|i| (l[0][0].data[i] - v(i)).abs() < 1e-5 && (l[1][n - 1].data[i] - v(i) * 4.0).abs() < 1e-5));
+        }
     }
     #[test]
     fn without_the_file_it_says_so() {

@@ -88,6 +88,52 @@ mod tests {
         });
     }
 
+    /// In the list of songs the same button starts and stops.
+    #[test]
+    fn listening_to_a_song_starts_and_stops() {
+        use crate::app::Dialog;
+        let ctx = egui::Context::default();
+        let mut a = App::new(&ctx, StartOptions { demo: true, full: Some(false), letters: Some(1.0), dialog: "split".into(), test: true, ..Default::default() });
+        let mut run = |events: Vec<Vec<egui::Event>>| {
+            for ev in events {
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))), events: ev, max_texture_side: Some(8192), focused: true, ..Default::default() };
+                let _ = ctx.run(raw, |ctx| a.frame(ctx));
+            }
+            let Dialog::Split(s) = &a.dialog else { panic!("the window is gone") };
+            s.heard.map(|h| (h.0, h.1))
+        };
+        assert_eq!(run(vec![vec![]; 6]), None);
+        let place = |last: bool| ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("listen at", last)))).expect("no button").center();
+        assert_eq!(run(click(place(false).into())), Some((Some(1), false)));
+        assert_eq!(run(click(place(true).into())), Some((Some(1), true)));
+        assert_eq!(run(click(place(true).into())), None);
+        assert_eq!(run(click(place(false).into())), Some((Some(1), false)));
+        assert_eq!(run(click(place(false).into())), None);
+    }
+
+    /// A number typed for the first song, and three digits, show up in the file names.
+    #[test]
+    fn first_number_is_typed() {
+        use crate::app::Dialog;
+        let ctx = egui::Context::default();
+        let mut a = App::new(&ctx, StartOptions { demo: true, full: Some(false), letters: Some(1.0), dialog: "split".into(), test: true, ..Default::default() });
+        let mut run = |events: Vec<Vec<egui::Event>>| {
+            for ev in events {
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1000.0))), events: ev, max_texture_side: Some(8192), focused: true, ..Default::default() };
+                let _ = ctx.run(raw, |ctx| a.frame(ctx));
+            }
+            let Dialog::Split(s) = &a.dialog else { panic!("the window is gone") };
+            crate::split::file_names(&a.set.split, &s.labels())
+        };
+        assert!(run(vec![vec![]; 6])[0].starts_with("01 - "));
+        let place = |n: &str| ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(n))).expect("not there").center();
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        run(click(place("first number").into()));
+        run(vec![vec![], vec![egui::Event::Text("12".into())], vec![key(egui::Key::Enter, true)], vec![key(egui::Key::Enter, false)], vec![]]);
+        let l = run(click(place("three digits").into()));
+        assert!(l[0].starts_with("012 - ") && l[2].starts_with("014 - "), "{l:?}");
+    }
+
     /// Every window has an X at its top right that goes back to the main page; a running recording must be stopped first.
     #[test]
     fn every_window_has_an_x() {

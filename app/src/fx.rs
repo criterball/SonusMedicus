@@ -45,8 +45,12 @@ fn wide(k: Kind) -> bool {
 struct Known {
     noise: std::cell::OnceCell<Vec<Vec<f32>>>,
     hum: std::cell::OnceCell<Option<f64>>,
+    /// The voice: its filters and its usual loudness.
+    voice: std::cell::OnceCell<(Vec<Filter>, f32)>,
     /// Clicks found so far.
     clicks: std::cell::Cell<usize>,
+    /// So many samples at the start of this piece were counted with the one before.
+    again: std::cell::Cell<usize>,
     /// The sound is worked out in pieces: more run-up for each, and the same steps as if it were done in one go.
     pieces: bool,
 }
@@ -69,11 +73,13 @@ fn work(s: &Sound, part: &Range<usize>, piece: &Range<usize>, kind: Kind, v: &[f
         let mut from = piece.start.saturating_sub(rate as usize);
         if known.pieces {
             let first = part.start.saturating_sub(rate as usize);
-            from = first + piece.start.saturating_sub(rate as usize * if kind == Kind::Clicks { 1 } else { 10 }).saturating_sub(first) / 65536 * 65536;
+            // The AI model hears in steps of a hundredth of a second: whole seconds keep them where they would be.
+            let grid = if kind == Kind::SmartVoice { rate as usize } else { 65536 };
+            from = first + piece.start.saturating_sub(rate as usize * if kind == Kind::Clicks { 1 } else { 10 }).saturating_sub(first) / grid * grid;
         }
         let to = (piece.end + rate as usize / 3).min(len);
         let whole = *part == (0..len);
-        let (mut new, note) = context(s, part, cut(from..to), kind, v, w, whole, known)?;
+        let (mut new, note) = context(s, part, cut(from..to), kind, v, w, whole, known, piece.start - from + known.again.get()..piece.end - from)?;
         for (c, d) in new.iter_mut().zip(&s.ch) {
             c.truncate(piece.end - from);
             c.drain(..piece.start - from);
@@ -119,20 +125,13 @@ fn work(s: &Sound, part: &Range<usize>, piece: &Range<usize>, kind: Kind, v: &[f
             m.swap(0, 1);
             done(m)
         }
-        Kind::Echo => echo(cut(piece.clone()), rate, v, w),
-        Kind::Room => room(cut(piece.clone()), rate, v, w),
-        Kind::Speed => done(stretch(&cut(piece.clone()), rate, 100.0 / v[0] as f64, w)?),
-        Kind::Pitch => {
-            let r = 2f64.powf(v[0] as f64 / 12.0);
-            let n = piece.len();
-            if (r - 1.0).abs() < 1e-6 {
-                return done(cut(piece.clone()));
-            }
-            let long = stretch(&cut(piece.clone()), rate, r, w.part(0.0, 0.7))?;
-            let s = Sound::new((rate as f64 * r).round() as u32, long).at_rate(rate);
-            w.at(0.99)?;
-            done(s.ch.iter().map(|c| { let mut d = c.data.to_vec(); d.resize(n, 0.0); d }).collect())
+        Kind::Echo | Kind::Room => {
+            let mut all: Many = vec![vec![]; s.ch.len()];
+            ring(s, piece, kind, v, w, |_, x| all.iter_mut().zip(x).for_each(|(a, x)| a.extend_from_slice(x)))?;
+            let tail = all.iter_mut().map(|c| c.split_off(piece.len())).collect();
+            Ok(Out { new: all, tail, note: String::new() })
         }
+        Kind::Speed | Kind::Pitch => done(longer(s, piece, kind, v, w)?.iter().map(|c| c.data.to_vec()).collect()),
         _ => Err("This one does not work yet.".into()),
     }
 }
@@ -140,13 +139,12 @@ fn work(s: &Sound, part: &Range<usize>, piece: &Range<usize>, kind: Kind, v: &[f
 /// The whole effect: the new sound and where the changed stretch lies in it.
 pub fn apply(s: &Sound, part: Range<usize>, kind: Kind, v: &[f32], p: &Progress) -> Result<(Sound, Range<usize>, String), String> {
     // 120 MB in one go.
-    apply_in(s, part, kind, v, p, 30_000_000 / s.ch.len().max(1))
+    apply_in(s, part, kind, v, Way { p, from: 0.0, to: 1.0 }, 30_000_000 / s.ch.len().max(1))
 }
 
 /// For long sounds: piece by piece straight to its place, so that the memory need not hold all of it. Only where the length stays
 /// and a piece does not depend on what lies far away.
-fn in_pieces(s: &Sound, part: &Range<usize>, kind: Kind, v: &[f32], p: &Progress, size: usize) -> Result<(Vec<Channel>, String), String> {
-    let known = Known { pieces: true, ..Known::default() };
+fn in_pieces(s: &Sound, part: &Range<usize>, kind: Kind, v: &[f32], known: &Known, all: Way, size: usize) -> Result<(Vec<Channel>, String), String> {
     let soft = s.rate as usize / 200;
     let count = part.len().div_ceil(size);
     let mut to: Vec<Maker> = s.ch.iter().map(|c| { let mut m = Maker::new(s.len()); m.add(&c.data[..part.start]); m }).collect();
@@ -155,10 +153,11 @@ fn in_pieces(s: &Sound, part: &Range<usize>, kind: Kind, v: &[f32], p: &Progress
     let mut note = String::new();
     for i in 0..count {
         let (a, b) = (part.start + i * size, (part.start + (i + 1) * size).min(part.end));
-        let w = Way { p, from: i as f32 / count as f32, to: (i + 1) as f32 / count as f32 };
+        let w = all.part(i as f32 / count as f32, (i + 1) as f32 / count as f32);
         w.at(0.0)?;
         let early = soft.min(a - part.start);
-        let o = work(s, part, &(a - early..b), kind, v, &known, w)?;
+        known.again.set(early);
+        let o = work(s, part, &(a - early..b), kind, v, known, w)?;
         for (c, mut d) in o.new.into_iter().enumerate() {
             if let Some(old) = wait.get(c) {
                 for (k, (n, o)) in d.iter_mut().zip(old).enumerate() {
@@ -175,43 +174,88 @@ fn in_pieces(s: &Sound, part: &Range<usize>, kind: Kind, v: &[f32], p: &Progress
     Ok((to.into_iter().zip(&s.ch).map(|(mut m, c)| { m.add(&c.data[part.end..]); m.done() }).collect(), note))
 }
 
-fn apply_in(s: &Sound, part: Range<usize>, kind: Kind, v: &[f32], p: &Progress, size: usize) -> Result<(Sound, Range<usize>, String), String> {
+fn apply_in(s: &Sound, part: Range<usize>, kind: Kind, v: &[f32], w: Way, size: usize) -> Result<(Sound, Range<usize>, String), String> {
     use Kind::*;
     let mut kind = kind;
     let mut v = v.to_vec();
+    if part.is_empty() {
+        return Err("There is no sound here.".into());
+    }
+    let whole = part == (0..s.len());
+    let known = Known { pieces: true, ..Known::default() };
+    let again = |new: &Sound, kind: Kind, v: &[f32], w: Way| Ok::<_, String>(Sound { ch: in_pieces(new, &part, kind, v, &Known { pieces: true, ..Known::default() }, w, size)?.0, ..new.clone() });
     // The last piece must not be a tiny rest.
-    if part.len() > size + size / 2 && matches!(kind, Volume | Level | FadeIn | FadeOut | Silence | Reverse | Swap | Hiss | Hum | Clicks | Equalizer | Compressor | Limiter | Gate | NoVoice) {
-        if kind == Level {
-            // The loudest point is looked for only once.
-            let top = s.ch.iter().flat_map(|c| &c.data[part.clone()]).fold(0f32, |m, x| m.max(x.abs()));
-            if top < 1e-6 {
-                return Err("This part is silent: there is nothing to make louder.".into());
-            }
-            (kind, v) = (Volume, vec![v[0] - 20.0 * top.log10()]);
+    let long = part.len() > size + size / 2;
+    let done = |new: Sound, note: String| { let note = warned(note, s, &new, &part, &part); Ok((new, part.clone(), note)) };
+    match kind {
+        Echo | Room => {
+            let mut to: Vec<Maker> = s.ch.iter().map(|c| { let mut m = Maker::new(s.len()); m.add(&c.data[..part.start]); m }).collect();
+            ring(s, &part, kind, &v, w, |i, x| for ((m, x), c) in to.iter_mut().zip(x.iter_mut()).zip(&s.ch) {
+                // What rings on is added to whatever follows.
+                let first = part.len().saturating_sub(i).min(x.len());
+                x[first..].iter_mut().zip(c.data.get(part.start + i + first..).unwrap_or(&[])).for_each(|(x, d)| *x += d);
+                m.add(x);
+            })?;
+            let ch = to.into_iter().zip(&s.ch).map(|(mut m, c)| { let n = m.len(); m.add(c.data.get(n..).unwrap_or(&[])); m.done() }).collect();
+            return done(Sound { ch, ..s.clone() }, String::new());
         }
-        let (ch, note) = in_pieces(s, &part, kind, &v, p, size)?;
-        let new = Sound { ch, ..s.clone() };
-        let note = warned(note, s, &new, &part, &part);
-        return Ok((new, part, note));
+        Speed | Pitch => {
+            let ch = longer(s, &part, kind, &v, w)?;
+            let end = part.start + ch.first().map_or(0, |c| c.data.len());
+            // Markers inside move along when the stretch becomes longer or shorter.
+            let k = (end - part.start) as f64 / part.len() as f64;
+            let marks = s.marks.iter().filter(|m| part.contains(&m.at)).map(|m| crate::sound::Mark { at: ((m.at - part.start) as f64 * k) as usize, name: m.name.clone() }).collect();
+            let new = s.with(part.clone(), &Sound { marks: std::sync::Arc::new(marks), ch, ..Sound::new(s.rate, vec![]) });
+            let note = warned(String::new(), s, &new, &part, &(part.start..end));
+            return Ok((new, part.start..end, note));
+        }
+        Volume | Level | FadeIn | FadeOut | Silence | Reverse | Swap | Hiss | Hum | Clicks | Equalizer | Compressor | Limiter | Gate | NoVoice if long => {
+            if kind == Level {
+                // The loudest point is looked for only once.
+                let top = s.ch.iter().flat_map(|c| &c.data[part.clone()]).fold(0f32, |m, x| m.max(x.abs()));
+                if top < 1e-6 {
+                    return Err("This part is silent: there is nothing to make louder.".into());
+                }
+                (kind, v) = (Volume, vec![v[0] - 20.0 * top.log10()]);
+            }
+            let (ch, note) = in_pieces(s, &part, kind, &v, &known, w, size)?;
+            return done(Sound { ch, ..s.clone() }, note);
+        }
+        Restore if long => {
+            let (ch, note) = in_pieces(s, &part, kind, &v, &known, w.part(0.0, 0.9), size)?;
+            let mut new = Sound { ch, ..s.clone() };
+            let top = new.loudest(part.clone());
+            if whole && top > 1e-4 {
+                new = again(&new, Volume, &[20.0 * fitting(top).log10()], w.part(0.9, 1.0))?;
+            }
+            return done(new, note);
+        }
+        Voice if long => {
+            let (ch, note) = in_pieces(s, &part, kind, &v, &known, w.part(0.0, 0.8), size)?;
+            let mut new = Sound { ch, ..s.clone() };
+            if v[0] > 0.0 {
+                let now = active(&new.ch.iter().map(|c| &c.data[part.clone()]).collect::<Vec<_>>(), s.rate);
+                if whole && now > 1e-5 {
+                    new = again(&new, Volume, &[20.0 * spoken(now).log10()], w.part(0.8, 0.9))?;
+                }
+                new = again(&new, Limiter, &[-1.0, 80.0], w.part(0.9, 1.0))?;
+            }
+            return done(new, note);
+        }
+        SmartVoice if long => {
+            // The model works with much larger numbers of its own, so the pieces are smaller.
+            let (ch, note) = in_pieces(s, &part, kind, &[v[0], 0.0], &known, if v[1] > 0.0 { w.part(0.0, 0.8) } else { w }, (size / 3).max(1))?;
+            let new = Sound { ch, ..s.clone() };
+            if v[1] > 0.0 {
+                return apply_in(&new, part, Voice, &v[1..], w.part(0.8, 1.0), size);
+            }
+            return done(new, note);
+        }
+        _ => {}
     }
-    let v = &v[..];
-    let o = work(s, &part, &part, kind, v, &Known::default(), Way { p, from: 0.0, to: 1.0 })?;
-    let end = part.start + o.new.first().map_or(0, Vec::len);
-    // Markers inside move along when the stretch becomes longer or shorter.
-    let k = (end - part.start) as f64 / part.len().max(1) as f64;
-    let marks = s.marks.iter().filter(|m| part.contains(&m.at)).map(|m| crate::sound::Mark { at: ((m.at - part.start) as f64 * k) as usize, name: m.name.clone() }).collect();
-    let mut new = s.with(part.clone(), &Sound { marks: std::sync::Arc::new(marks), ..Sound::new(s.rate, o.new) });
-    if o.tail.iter().any(|t| !t.is_empty()) {
-        let ch = new.ch.iter().zip(&o.tail).map(|(c, t)| {
-            let mut d = c.data.to_vec();
-            d.resize(d.len().max(end + t.len()), 0.0);
-            d[end..].iter_mut().zip(t).for_each(|(d, t)| *d += t);
-            d
-        }).collect();
-        new = Sound { tags: s.tags.clone(), marks: new.marks.clone(), ..Sound::new(s.rate, ch) };
-    }
-    let note = warned(o.note, s, &new, &part, &(part.start..end));
-    Ok((new, part.start..end, note))
+    let o = work(s, &part, &part, kind, &v, &Known::default(), w)?;
+    let new = s.with(part.clone(), &Sound { marks: std::sync::Arc::new(s.marks.iter().filter(|m| part.contains(&m.at)).map(|m| crate::sound::Mark { at: m.at - part.start, name: m.name.clone() }).collect()), ..Sound::new(s.rate, o.new) });
+    done(new, o.note)
 }
 
 fn warned(mut note: String, s: &Sound, new: &Sound, part: &Range<usize>, now: &Range<usize>) -> String {
@@ -231,7 +275,9 @@ pub fn trial(s: &Sound, part: Range<usize>, piece: Range<usize>, kind: Kind, v: 
     Ok((Sound::new(s.rate, o.new), o.note))
 }
 
-fn context(s: &Sound, part: &Range<usize>, mut x: Many, kind: Kind, v: &[f32], w: Way, whole: bool, known: &Known) -> Result<(Many, String), String> {
+/// `own`: what of `x` belongs to this piece; the rest is there for the run-up.
+#[allow(clippy::too_many_arguments)]
+fn context(s: &Sound, part: &Range<usize>, mut x: Many, kind: Kind, v: &[f32], w: Way, whole: bool, known: &Known, own: Range<usize>) -> Result<(Many, String), String> {
     let rate = s.rate;
     let mut note = String::new();
     match kind {
@@ -253,7 +299,7 @@ fn context(s: &Sound, part: &Range<usize>, mut x: Many, kind: Kind, v: &[f32], w
             hum(&mut x, rate, found.unwrap_or(v[0] as f64), if found.is_some() { 1.5 } else { 3.0 }, v[1].round() as usize, v[2], w.part(0.5, 1.0))?;
         }
         Kind::Clicks => {
-            known.clicks.set(known.clicks.get() + clicks(&mut x, rate, v[0], v[1], w)?);
+            known.clicks.set(known.clicks.get() + clicks(&mut x, rate, v[0], v[1], w)?.iter().filter(|c| own.contains(c)).count());
             note = clicks_note(known.clicks.get());
         }
         Kind::Equalizer => equalizer(&mut x, rate, v, w)?,
@@ -264,40 +310,56 @@ fn context(s: &Sound, part: &Range<usize>, mut x: Many, kind: Kind, v: &[f32], w
         Kind::Restore => {
             let k = v[0] / 100.0;
             if k > 0.0 {
-                let n = clicks(&mut x, rate, 15.0 + 50.0 * k, 2.0, w.part(0.0, 0.3))?;
-                let mut said = vec![clicks_note(n)];
-                for base in [50.0, 60.0] {
-                    if let Some(f) = find_hum(s, part, base, w.part(0.3, 0.4))? {
-                        hum(&mut x, rate, f, 1.5, 8, 20.0 + 30.0 * k, w.part(0.4, 0.45))?;
-                        said.push(format!("Humming at {f:.2} Hz was removed."));
-                        break;
-                    }
+                known.clicks.set(known.clicks.get() + clicks(&mut x, rate, 15.0 + 50.0 * k, 2.0, w.part(0.0, 0.3))?.iter().filter(|c| own.contains(c)).count());
+                let mut said = vec![clicks_note(known.clicks.get())];
+                if known.hum.get().is_none() {
+                    let mut f = find_hum(s, part, 50.0, w.part(0.3, 0.35))?;
+                    if f.is_none() { f = find_hum(s, part, 60.0, w.part(0.35, 0.4))? }
+                    let _ = known.hum.set(f);
                 }
-                let noise = learn(s, part, w.part(0.45, 0.55))?;
-                hiss(&mut x, rate, &noise, 24.0 * k, 3.0 + 5.0 * k, 3.0, w.part(0.55, 1.0))?;
+                if let Some(f) = *known.hum.get().unwrap() {
+                    hum(&mut x, rate, f, 1.5, 8, 20.0 + 30.0 * k, w.part(0.4, 0.45))?;
+                    said.push(format!("Humming at {f:.2} Hz was removed."));
+                }
+                if known.noise.get().is_none() {
+                    let _ = known.noise.set(learn(s, part, w.part(0.45, 0.55))?);
+                }
+                hiss(&mut x, rate, known.noise.get().unwrap(), 24.0 * k, 3.0 + 5.0 * k, 3.0, w.part(0.55, 1.0))?;
                 note = said.join(" ");
             }
             // Louder only when all of it changes; a part must not stick out.
             let top = x.iter().flatten().fold(0f32, |m, x| m.max(x.abs()));
-            if whole && top > 1e-4 {
-                let g = (from_db(-1.0) / top).min(from_db(24.0));
+            // In pieces, the loudest point of all is known only afterwards.
+            if whole && !known.pieces && top > 1e-4 {
+                let g = fitting(top);
                 x.iter_mut().flatten().for_each(|x| *x *= g);
             }
         }
         Kind::Voice => {
             let k = v[0] / 100.0;
             if k > 0.0 {
-                let noise = learn(s, part, w.part(0.0, 0.1))?;
-                hiss(&mut x, rate, &noise, 28.0 * k, 6.0, 3.0, w.part(0.1, 0.6))?;
+                if known.noise.get().is_none() {
+                    let _ = known.noise.set(learn(s, part, w.part(0.0, 0.1))?);
+                }
+                let noise = known.noise.get().unwrap();
+                hiss(&mut x, rate, noise, 28.0 * k, 6.0, 3.0, w.part(0.1, 0.6))?;
                 let r = rate as f64;
-                let set = [vec![Filter::high_pass(r, 80.0, 0.7), Filter::high_pass(r, 60.0, 0.7)], tone(s, part, &noise, k as f64, w.part(0.6, 0.7))?].concat();
-                x.iter_mut().for_each(|c| run(&set, c));
+                if known.voice.get().is_none() {
+                    let set = [vec![Filter::high_pass(r, 80.0, 0.7), Filter::high_pass(r, 60.0, 0.7)], tone(s, part, noise, k as f64, w.part(0.6, 0.7))?].concat();
+                    let usual = 20.0 * active(&s.ch.iter().map(|c| &c.data[part.clone()]).collect::<Vec<_>>(), rate).max(1e-5).log10();
+                    let _ = known.voice.set((set, usual));
+                }
+                let (set, usual) = known.voice.get().unwrap();
+                x.iter_mut().for_each(|c| run(set, c));
                 // The compressor starts a little below the usual loudness of this voice.
-                let usual = 20.0 * active(&s.ch.iter().map(|c| &c.data[part.clone()]).collect::<Vec<_>>(), rate).max(1e-5).log10();
                 compressor(&mut x, rate, &[(usual - 2.0).max(-60.0), 1.0 + 3.0 * k, 8.0, 140.0, 0.0], w.part(0.7, 0.85))?;
+                // In pieces, how loud all of it has become is known only afterwards; the rest follows then.
+                if known.pieces {
+                    return Ok((x, note));
+                }
                 let now = active(&x.iter().map(|c| &c[..]).collect::<Vec<_>>(), rate);
                 if whole && now > 1e-5 {
-                    let g = (from_db(-18.0) / now).clamp(from_db(-12.0), from_db(24.0));
+                    let g = spoken(now);
                     x.iter_mut().flatten().for_each(|x| *x *= g);
                 }
                 limiter(&mut x, rate, from_db(-1.0), 80.0, w.part(0.85, 1.0))?;
@@ -308,12 +370,21 @@ fn context(s: &Sound, part: &Range<usize>, mut x: Many, kind: Kind, v: &[f32], w
             crate::ai::rescue(&mut x, rate, v[0], &|k| first.at(k))?;
             if v[1] > 0.0 {
                 let clean = Sound::new(rate, x.clone());
-                return context(&clean, &(0..clean.len()), x, Kind::Voice, &v[1..], w.part(0.8, 1.0), whole, &Known::default());
+                return context(&clean, &(0..clean.len()), x, Kind::Voice, &v[1..], w.part(0.8, 1.0), whole, &Known::default(), own);
             }
         }
         _ => unreachable!("not one of the wide effects"),
     }
     Ok((x, note))
+}
+
+/// The gain that brings the loudest point just below full.
+fn fitting(top: f32) -> f32 {
+    (from_db(-1.0) / top).min(from_db(24.0))
+}
+/// The gain that brings a voice to its usual loudness.
+fn spoken(now: f32) -> f32 {
+    (from_db(-18.0) / now).clamp(from_db(-12.0), from_db(24.0))
 }
 
 fn clicks_note(n: usize) -> String {
@@ -566,169 +637,261 @@ fn gate(x: &mut Many, rate: u32, v: &[f32], w: Way) -> Result<(), String> {
 
 // ---------------------------------------------------------------- echo and room
 
-fn silent_after(x: &Many, more: usize) -> Many {
-    x.iter().map(|c| { let mut c = c.clone(); c.resize(c.len() + more, 0.0); c }).collect()
+/// Something that rings on: gets the sound in blocks of any length, and changes them in place.
+trait Rings {
+    /// So many samples longer than the sound.
+    fn more(&self) -> usize;
+    fn block(&mut self, x: &mut Many);
 }
 
-fn split(mut all: Many, at: usize) -> Out {
-    let tail = all.iter_mut().map(|c| c.split_off(at)).collect();
-    Out { new: all, tail, note: String::new() }
-}
-
-fn echo(x: Many, rate: u32, v: &[f32], w: Way) -> Result<Out, String> {
-    let gap = ((v[0] / 1000.0 * rate as f32) as usize).max(1);
-    let (again, wet) = (v[1] / 100.0, v[2] / 100.0);
-    // Until the repeats are 60 dB down, 20 seconds at most.
-    let repeats = if again < 0.001 { 1.0 } else { 1.0 + (-60.0 / (20.0 * again.log10())).ceil() };
-    let more = if wet == 0.0 { 0 } else { ((repeats * gap as f32) as usize).min(rate as usize * 20) };
-    let n = x[0].len();
-    let mut all = silent_after(&x, more);
-    let count = all.len() as f32;
-    for (i, c) in all.iter_mut().enumerate() {
-        w.at(i as f32 / count)?;
-        let mut line = vec![0f32; gap];
-        for (j, s) in c.iter_mut().enumerate() {
-            let old = line[j % gap];
-            line[j % gap] = *s + old * again;
-            *s += old * wet;
-        }
+/// Lets a stretch flow through echo or room, and silence after it. `to` gets every block and where it begins.
+fn ring(s: &Sound, part: &Range<usize>, kind: Kind, v: &[f32], w: Way, mut to: impl FnMut(usize, &mut Many)) -> Result<(), String> {
+    let (rate, n) = (s.rate, s.ch.len());
+    let mut r: Box<dyn Rings> = if kind == Kind::Echo { Box::new(Echo::new(n, rate, v)) } else { Box::new(Room::new(n, rate, v)) };
+    let total = part.len() + r.more();
+    for a in (0..total).step_by(1 << 17) {
+        w.at(a as f32 / total as f32)?;
+        let b = (a + (1 << 17)).min(total);
+        let mut x: Many = s.ch.iter().map(|c| {
+            let mut d = c.data[part.start + a.min(part.len())..part.start + b.min(part.len())].to_vec();
+            d.resize(b - a, 0.0);
+            d
+        }).collect();
+        r.block(&mut x);
+        to(a, &mut x);
     }
-    Ok(split(all, n))
+    Ok(())
+}
+
+struct Echo { gap: usize, again: f32, wet: f32, more: usize, line: Many, at: usize }
+
+impl Echo {
+    fn new(n: usize, rate: u32, v: &[f32]) -> Echo {
+        let gap = ((v[0] / 1000.0 * rate as f32) as usize).max(1);
+        let (again, wet) = (v[1] / 100.0, v[2] / 100.0);
+        // Until the repeats are 60 dB down, 20 seconds at most.
+        let repeats = if again < 0.001 { 1.0 } else { 1.0 + (-60.0 / (20.0 * again.log10())).ceil() };
+        let more = if wet == 0.0 { 0 } else { ((repeats * gap as f32) as usize).min(rate as usize * 20) };
+        Echo { gap, again, wet, more, line: vec![vec![0.0; gap]; n], at: 0 }
+    }
+}
+impl Rings for Echo {
+    fn more(&self) -> usize {
+        self.more
+    }
+    fn block(&mut self, x: &mut Many) {
+        for (c, line) in x.iter_mut().zip(&mut self.line) {
+            for (j, s) in c.iter_mut().enumerate() {
+                let j = (self.at + j) % self.gap;
+                let old = line[j];
+                line[j] = *s + old * self.again;
+                *s += old * self.wet;
+            }
+        }
+        self.at += x[0].len();
+    }
 }
 
 /// Eight echoes of different length that feed each other.
-fn room(x: Many, rate: u32, v: &[f32], w: Way) -> Result<Out, String> {
-    let (size, rings, wet) = (v[0] / 100.0, v[1], v[2] / 100.0);
-    let r = rate as f32;
-    let lens = [29.7f32, 37.1, 41.1, 43.7, 53.3, 59.9, 67.7, 73.1].map(|ms| (ms / 1000.0 * (0.3 + 1.2 * size) * r) as usize | 1);
-    let keep = lens.map(|l| 10f32.powf(-3.0 * l as f32 / (rings * r)));
-    let level = (1.0 - keep.iter().map(|k| k * k).sum::<f32>() / 8.0).sqrt();
-    // Air and walls swallow the high tones first.
-    let damp = (-std::f32::consts::TAU * 6500.0 / r).exp();
-    let later = (size * 0.025 * r) as usize + 1;
-    let n = x[0].len();
-    let dry = 1.0 - wet * wet;
-    let all = silent_after(&x, if wet == 0.0 { 0 } else { (rings * r) as usize + later });
-    let total = all[0].len();
-    let mut lines: Vec<Vec<f32>> = lens.iter().map(|l| vec![0.0; *l]).collect();
-    let mut soft = [0f32; 8];
-    // Two small diffusers in front for each side.
-    let spread = [0.0047f32, 0.0036].map(|t| (t * r) as usize + 1);
-    let sides = all.len().min(2);
-    let mut all_pass = vec![spread.map(|l| vec![0f32; l]); sides];
-    let mut before = vec![vec![0f32; later]; sides];
-    let mut out: Many = vec![vec![0.0; total]; all.len()];
-    for i in 0..total {
-        if i % 200_000 == 0 {
-            w.at(i as f32 / total as f32)?;
+struct Room {
+    wet: f32, more: usize, level: f32, damp: f32, later: usize,
+    lens: [usize; 8], keep: [f32; 8], lines: Many, soft: [f32; 8],
+    /// Two small diffusers in front for each side.
+    all_pass: Vec<[Vec<f32>; 2]>, before: Many,
+    low: Filter, state: Vec<[f64; 2]>, at: usize,
+}
+
+impl Room {
+    fn new(n: usize, rate: u32, v: &[f32]) -> Room {
+        let (size, rings, wet) = (v[0] / 100.0, v[1], v[2] / 100.0);
+        let r = rate as f32;
+        let lens = [29.7f32, 37.1, 41.1, 43.7, 53.3, 59.9, 67.7, 73.1].map(|ms| (ms / 1000.0 * (0.3 + 1.2 * size) * r) as usize | 1);
+        let keep = lens.map(|l| 10f32.powf(-3.0 * l as f32 / (rings * r)));
+        let later = (size * 0.025 * r) as usize + 1;
+        let spread = [0.0047f32, 0.0036].map(|t| (t * r) as usize + 1);
+        let sides = n.min(2);
+        Room {
+            wet, more: if wet == 0.0 { 0 } else { (rings * r) as usize + later }, later, lens, keep,
+            level: (1.0 - keep.iter().map(|k| k * k).sum::<f32>() / 8.0).sqrt(),
+            // Air and walls swallow the high tones first.
+            damp: (-std::f32::consts::TAU * 6500.0 / r).exp(),
+            lines: lens.iter().map(|l| vec![0.0; *l]).collect(), soft: [0.0; 8],
+            all_pass: vec![spread.map(|l| vec![0f32; l]); sides], before: vec![vec![0f32; later]; sides],
+            low: Filter::high_pass(r as f64, 110.0, 0.7), state: vec![[0.0; 2]; n], at: 0,
         }
-        let mut feed = [0f32; 2];
-        for c in 0..sides {
-            let mut s = std::mem::replace(&mut before[c][i % later], all[c][i]);
-            for line in all_pass[c].iter_mut() {
-                let l = line.len();
-                let old = line[i % l];
-                let put = s + old * 0.6;
-                line[i % l] = put;
-                s = old - put * 0.6;
+    }
+}
+impl Rings for Room {
+    fn more(&self) -> usize {
+        self.more
+    }
+    fn block(&mut self, x: &mut Many) {
+        let (n, sides) = (x.len(), self.before.len());
+        let dry = 1.0 - self.wet * self.wet;
+        for j in 0..x[0].len() {
+            let i = self.at + j;
+            let mut feed = [0f32; 2];
+            for c in 0..sides {
+                let mut s = std::mem::replace(&mut self.before[c][i % self.later], x[c][j]);
+                for line in self.all_pass[c].iter_mut() {
+                    let l = line.len();
+                    let old = line[i % l];
+                    let put = s + old * 0.6;
+                    line[i % l] = put;
+                    s = old - put * 0.6;
+                }
+                feed[c] = s;
             }
-            feed[c] = s;
-        }
-        if sides == 1 {
-            feed[1] = feed[0];
-        }
-        let mut a = [0f32; 8];
-        for k in 0..8 {
-            let now = lines[k][i % lens[k]];
-            soft[k] = now + (soft[k] - now) * damp;
-            a[k] = soft[k] * keep[k];
-        }
-        let e = a;
-        // Everything into everything, without gain (Hadamard).
-        for h in [1, 2, 4] {
+            if sides == 1 {
+                feed[1] = feed[0];
+            }
+            let mut a = [0f32; 8];
             for k in 0..8 {
-                if k & h == 0 {
-                    (a[k], a[k + h]) = (a[k] + a[k + h], a[k] - a[k + h]);
+                let now = self.lines[k][i % self.lens[k]];
+                self.soft[k] = now + (self.soft[k] - now) * self.damp;
+                a[k] = self.soft[k] * self.keep[k];
+            }
+            let e = a;
+            // Everything into everything, without gain (Hadamard).
+            for h in [1, 2, 4] {
+                for k in 0..8 {
+                    if k & h == 0 {
+                        (a[k], a[k + h]) = (a[k] + a[k + h], a[k] - a[k + h]);
+                    }
                 }
             }
+            for k in 0..8 {
+                self.lines[k][i % self.lens[k]] = a[k] * 0.353_553_4 + feed[k % 2];
+            }
+            let heard = [e[0] + e[2] - e[4] + e[6] + 0.5 * (e[1] - e[3]), e[1] + e[3] - e[5] + e[7] + 0.5 * (e[0] - e[2])];
+            for (c, (x, state)) in x.iter_mut().zip(&mut self.state).enumerate() {
+                let h = if n == 1 { (heard[0] + heard[1]) * 0.7 } else { heard[c % 2] };
+                let o = self.low.step((h * self.level) as f64, state) as f32;
+                x[j] = x[j] * dry + o * self.wet;
+            }
         }
-        for k in 0..8 {
-            lines[k][i % lens[k]] = a[k] * 0.353_553_4 + feed[k % 2];
-        }
-        let heard = [e[0] + e[2] - e[4] + e[6] + 0.5 * (e[1] - e[3]), e[1] + e[3] - e[5] + e[7] + 0.5 * (e[0] - e[2])];
-        for (c, o) in out.iter_mut().enumerate() {
-            let h = if all.len() == 1 { (heard[0] + heard[1]) * 0.7 } else { heard[c % 2] };
-            o[i] = h * level;
-        }
+        self.at += x[0].len();
     }
-    let low = [Filter::high_pass(r as f64, 110.0, 0.7)];
-    for (o, a) in out.iter_mut().zip(&all) {
-        run(&low, o);
-        o.iter_mut().zip(a).for_each(|(o, a)| *o = *a * dry + *o * wet);
-    }
-    Ok(split(out, n))
 }
 
 // ---------------------------------------------------------------- faster, slower
 
+/// The stretch faster or slower, or higher or lower.
+fn longer(s: &Sound, part: &Range<usize>, kind: Kind, v: &[f32], w: Way) -> Result<Vec<Channel>, String> {
+    let x: Vec<&[f32]> = s.ch.iter().map(|c| &c.data[part.clone()]).collect();
+    let go = |by: f64, w: Way| {
+        let mut to: Vec<Maker> = x.iter().map(|_| Maker::new((part.len() as f64 * by).round() as usize)).collect();
+        stretch(&x, s.rate, by, w, |c, d| to[c].add(d))?;
+        Ok::<_, String>(to.into_iter().map(Maker::done).collect::<Vec<_>>())
+    };
+    if kind == Kind::Speed {
+        return go(100.0 / v[0] as f64, w);
+    }
+    let r = 2f64.powf(v[0] as f64 / 12.0);
+    if (r - 1.0).abs() < 1e-6 {
+        return go(1.0, w);
+    }
+    // Longer first, then played so much faster that it is as long as before.
+    let long = Sound { ch: go(r, w.part(0.0, 0.7))?, ..Sound::new((s.rate as f64 * r).round() as u32, vec![]) }.at_rate(s.rate);
+    w.at(0.99)?;
+    let n = part.len();
+    Ok(long.ch.iter().map(|c| { let m = n.min(c.data.len()); Channel::joined(&[&c.data[..m], &vec![0.0; n - m]]) }).collect())
+}
+
+/// The mean of all channels around the place where the work is, also four samples in one.
+struct Near<'a> { x: &'a [&'a [f32]], from: usize, mid: Vec<f32>, few: Vec<f32> }
+
+const ROUGH: usize = 4;
+
+impl Near<'_> {
+    /// Has everything from `a` to `b` afterwards.
+    fn reach(&mut self, a: usize, b: usize) {
+        let n = self.x[0].len();
+        let old = a.saturating_sub(self.from) / ROUGH * ROUGH;
+        if old > 1 << 16 && old <= self.mid.len() {
+            self.mid.drain(..old);
+            self.few.drain(..old / ROUGH);
+            self.from += old;
+        }
+        while self.from + self.mid.len() < b.min(n) {
+            let a = self.from + self.mid.len();
+            let c: Vec<f32> = (a..(a + ROUGH).min(n)).map(|i| self.x.iter().map(|c| c[i]).sum::<f32>()).collect();
+            self.few.push(c.iter().sum::<f32>() / ROUGH as f32);
+            self.mid.extend(c);
+        }
+    }
+}
+
+/// How well the samples from `b` on go together with those from `a` on; `d` begins at `from` and the whole has `all`.
+fn alike(d: &[f32], from: usize, all: usize, a: isize, b: isize, n: usize) -> f32 {
+    let (mut both, mut own) = (0f32, 1e-9f32);
+    for i in 0..n as isize {
+        let (p, q) = (a + i, b + i);
+        if p >= 0 && q >= 0 && (p as usize) < all && (q as usize) < all {
+            let (p, q) = (d[p as usize - from], d[q as usize - from]);
+            both += p * q;
+            own += q * q;
+        }
+    }
+    both / own.sqrt()
+}
+
 /// Makes the sound `by` times as long without changing its height: short pieces are laid over each other, each one
-/// moved a little to where it fits its neighbour best.
-fn stretch(x: &Many, rate: u32, by: f64, w: Way) -> Result<Many, String> {
+/// moved a little to where it fits its neighbour best. `to` gets the channel and what comes next in it.
+fn stretch(x: &[&[f32]], rate: u32, by: f64, w: Way, mut to: impl FnMut(usize, &[f32])) -> Result<(), String> {
     let n = x[0].len();
     let len = (n as f64 * by).round().max(1.0) as usize;
     if len == n {
-        return Ok(x.clone());
+        x.iter().enumerate().for_each(|(c, x)| to(c, x));
+        return Ok(());
     }
     let hop = (rate as usize / 50).max(8);
     let size = hop * 2;
     let reach = (rate as usize * 12 / 1000).max(4) as isize;
     // Where the pieces fit is looked up in the mean of all channels, first roughly and then exactly.
-    const ROUGH: usize = 4;
-    let mid: Vec<f32> = (0..n).map(|i| x.iter().map(|c| c[i]).sum::<f32>()).collect();
-    let few: Vec<f32> = mid.chunks(ROUGH).map(|c| c.iter().sum::<f32>() / ROUGH as f32).collect();
-    fn alike(d: &[f32], a: isize, b: isize, n: usize) -> f32 {
-        let (mut both, mut own) = (0f32, 1e-9f32);
-        for i in 0..n as isize {
-            let (p, q) = (a + i, b + i);
-            if p >= 0 && q >= 0 && (p as usize) < d.len() && (q as usize) < d.len() {
-                both += d[p as usize] * d[q as usize];
-                own += d[q as usize] * d[q as usize];
-            }
-        }
-        both / own.sqrt()
-    }
+    let mut near = Near { x, from: 0, mid: vec![], few: vec![] };
     let window: Vec<f32> = (0..size).map(|i| (0.5 - 0.5 * (TAU * i as f64 / size as f64).cos()) as f32).collect();
-    let mut out: Many = vec![vec![0.0; len + size]; x.len()];
+    // What the next pieces still add to.
+    let mut out: Many = vec![vec![0.0; size]; x.len()];
     let mut last: Option<isize> = None;
-    let mut to = 0usize;
-    while to < len + hop {
-        w.at(to as f32 / len as f32)?;
+    let (mut now, mut left) = (0usize, len);
+    while now < len + hop {
+        w.at(now as f32 / len as f32)?;
         // The middle of the piece decides which moment it shows.
-        let want = (to as f64 / by) as isize - hop as isize;
+        let want = (now as f64 / by) as isize - hop as isize;
         let at = match last {
             None => want,
             Some(l) => {
                 let goes_on = l + hop as isize;
                 let k = ROUGH as isize;
-                let best = |list: &mut dyn Iterator<Item = isize>, d: &[f32], a: isize, n: usize| list.map(|c| (alike(d, a, c, n), c)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1;
-                let r = best(&mut ((want - reach).div_euclid(k)..=(want + reach).div_euclid(k)), &few, goes_on.div_euclid(k), size / ROUGH) * k;
-                best(&mut (r - k..=r + k), &mid, goes_on, size)
+                let (low, high) = (goes_on.min(want - reach) - 4 * k, goes_on.max(want + reach) + size as isize + 4 * k);
+                near.reach(low.max(0) as usize, high.max(0) as usize);
+                let best = |list: &mut dyn Iterator<Item = isize>, like: &dyn Fn(isize) -> f32| list.map(|c| (like(c), c)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1;
+                let r = best(&mut ((want - reach).div_euclid(k)..=(want + reach).div_euclid(k)), &|c| alike(&near.few, near.from / ROUGH, n.div_ceil(ROUGH), goes_on.div_euclid(k), c, size / ROUGH)) * k;
+                best(&mut (r - k..=r + k), &|c| alike(&near.mid, near.from, n, goes_on, c, size))
             }
         };
-        for (o, c) in out.iter_mut().zip(x) {
-            for (i, g) in window.iter().enumerate() {
-                let (a, b) = (at + i as isize, to + i);
-                // The first piece begins half a piece early.
-                if b >= hop && a >= 0 && (a as usize) < n && b - hop < o.len() {
-                    o[b - hop] += c[a as usize] * g;
+        for (c, (o, x)) in out.iter_mut().zip(x).enumerate() {
+            for (i, (o, g)) in o.iter_mut().zip(&window).enumerate() {
+                let a = at + i as isize;
+                if a >= 0 && (a as usize) < n {
+                    *o += x[a as usize] * g;
                 }
             }
+            // The first piece begins half a piece early.
+            if now > 0 {
+                to(c, &o[..hop.min(left)]);
+            }
+            o.copy_within(hop.., 0);
+            o[hop..].fill(0.0);
+        }
+        if now > 0 {
+            left -= hop.min(left);
         }
         last = Some(at);
-        to += hop;
+        now += hop;
     }
-    out.iter_mut().for_each(|o| o.truncate(len));
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- sound as frequencies
@@ -983,27 +1146,34 @@ pub fn hum_filters(rate: u32, base: f64) -> Vec<Filter> {
     (1..=8).map(|h| base * h as f64).filter(|f| *f < r * 0.45).map(|f| Filter::dip(r, f, 1.5 + f * 0.004, 0.016)).collect()
 }
 /// Takes steady noise down by `less` dB. It is learned from `room` (nobody speaks there), or from the quietest moment.
-pub fn clean(x: &mut Many, s: &Sound, room: Option<&Sound>, less: f32) {
-    let room = room.filter(|r| r.rate == s.rate && r.ch.len() >= x.len() && r.len() > r.rate as usize / 2);
+pub fn clean(s: &Sound, room: Option<&Sound>, less: f32) -> Sound {
+    clean_in(s, room, less, 30_000_000 / s.ch.len().max(1))
+}
+fn clean_in(s: &Sound, room: Option<&Sound>, less: f32, size: usize) -> Sound {
+    let room = room.filter(|r| r.rate == s.rate && r.ch.len() >= s.ch.len() && r.len() > r.rate as usize / 2);
     if room.is_none() {
         // Without one quiet moment the "noise" would be the voice or the music itself.
         let mut l: Vec<f32> = s.ch[0].data.chunks((s.rate as usize / 5).max(1)).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt()).collect();
         l.sort_by(f32::total_cmp);
         if l.len() < 10 || l[l.len() / 30] * 3.2 > l[l.len() * 9 / 10] {
-            return;
+            return s.clone();
         }
     }
     let from = room.unwrap_or(s);
     let p = Progress::default();
     let w = Way { p: &p, from: 0.0, to: 1.0 };
-    if let Ok(noise) = learn(from, &(0..from.len()), w) {
-        let _ = hiss(x, s.rate, &noise, less, 6.0, 3.0, w);
-    }
+    let known = Known { pieces: true, ..Known::default() };
+    let Ok(noise) = learn(from, &(0..from.len()), w) else { return s.clone() };
+    let _ = known.noise.set(noise);
+    in_pieces(s, &(0..s.len()), Kind::Hiss, &[less, 6.0, 3.0], &known, w, size).map_or(s.clone(), |(ch, _)| Sound { ch, ..s.clone() })
 }
-pub fn limit(x: &mut Many, rate: u32, top: f32) {
-    if !x[0].is_empty() {
-        let _ = limiter(x, rate, top, 80.0, Way { p: &Progress::default(), from: 0.0, to: 1.0 });
+/// Nothing is louder than `top` dB afterwards.
+pub fn limit(s: &Sound, top: f32) -> Sound {
+    let known = Known { pieces: true, ..Known::default() };
+    if s.len() == 0 {
+        return s.clone();
     }
+    in_pieces(s, &(0..s.len()), Kind::Limiter, &[top, 80.0], &known, Way { p: &Progress::default(), from: 0.0, to: 1.0 }, 30_000_000 / s.ch.len().max(1)).map_or(s.clone(), |(ch, _)| Sound { ch, ..s.clone() })
 }
 
 /// `width`: how many Hz around each tone go too; narrow when the place is known exactly.
@@ -1020,13 +1190,13 @@ fn hum(x: &mut Many, rate: u32, base: f64, width: f64, tones: usize, less: f32, 
 
 // ---------------------------------------------------------------- clicks
 
-/// Finds samples that do not follow from the ones before them, and draws the curve anew in their place. Returns how many
+/// Finds samples that do not follow from the ones before them, and draws the curve anew in their place. Returns where
 /// clicks were repaired.
-fn clicks(x: &mut Many, rate: u32, sense: f32, longest: f32, w: Way) -> Result<usize, String> {
+fn clicks(x: &mut Many, rate: u32, sense: f32, longest: f32, w: Way) -> Result<Vec<usize>, String> {
     const ORDER: usize = 32;
     const BLOCK: usize = 4096;
     if sense <= 0.0 {
-        return Ok(0);
+        return Ok(vec![]);
     }
     // From 25 times the usual surprise down to 5 times.
     let limit = 25.0 * 0.2f64.powf(sense as f64 / 100.0);
@@ -1103,7 +1273,7 @@ fn clicks(x: &mut Many, rate: u32, sense: f32, longest: f32, w: Way) -> Result<u
     // One click in both channels, or mended in two steps, is one click.
     places.sort_unstable();
     places.dedup_by(|b, a| *b - *a < most + join);
-    Ok(places.len())
+    Ok(places)
 }
 
 /// Numbers that foretell a sample from the ones before it (Levinson and Durbin's method). The first is 1.
@@ -1510,19 +1680,55 @@ mod tests {
     #[test]
     fn long_sounds_in_pieces_sound_the_same() {
         let s = Sound { ..crate::sound::demo(40.0) };
-        let part = 30_000..s.len() - 20_000;
-        for e in effects::ALL.iter().filter(|e| !e.ai && !matches!(e.kind, Kind::Speed | Kind::Pitch | Kind::Restore | Kind::Voice | Kind::Echo | Kind::Room)) {
+        let p = Progress::default();
+        let w = Way { p: &p, from: 0.0, to: 1.0 };
+        let some = 30_000..s.len() - 20_000;
+        // Echo, room, speed and pitch flow through in one way, however long the sound is.
+        let list = effects::ALL.iter().filter(|e| !e.ai && !matches!(e.kind, Kind::Speed | Kind::Pitch | Kind::Echo | Kind::Room));
+        for (e, part) in list.flat_map(|e| [(e, some.clone()), (e, 0..s.len())]) {
             let mut v: Vec<f32> = e.knobs.iter().map(|k| k.start).collect();
             if e.kind == Kind::Equalizer {
                 v[1] = 6.0;
             }
-            let (a, _, n) = apply_in(&s, part.clone(), e.kind, &v, &Progress::default(), usize::MAX / 2).unwrap();
-            let (b, _, m) = apply_in(&s, part.clone(), e.kind, &v, &Progress::default(), 500_000).unwrap();
+            let (a, _, n) = apply_in(&s, part.clone(), e.kind, &v, w, usize::MAX / 2).unwrap();
+            let (b, _, m) = apply_in(&s, part.clone(), e.kind, &v, w, 500_000).unwrap();
             assert_eq!((a.len(), b.len()), (s.len(), s.len()));
             let off: Vec<f32> = a.ch.iter().zip(&b.ch).flat_map(|(a, b)| a.data.iter().zip(b.data.iter()).map(|(a, b)| a - b)).collect();
             let worst = off.iter().fold(0f32, |m, v| m.max(v.abs()));
             println!("{}: worst {worst:.1e}, {n} / {m}", e.name);
             assert!(worst < 1e-3, "{}: {worst}", e.name);
+            assert_eq!(n, m);
         }
+    }
+    #[test]
+    fn recordings_in_pieces_sound_the_same() {
+        let s = crate::sound::demo(40.0);
+        let hiss = noise(0.004, 40.0, 3);
+        // Half of it is a pause, so that there is something to learn from.
+        let s = Sound::new(s.rate, s.ch.iter().map(|c| c.data.iter().zip(&hiss).enumerate().map(|(i, (v, h))| if i / 90_000 % 2 == 0 { *h } else { v + h }).collect()).collect());
+        let room = Sound::new(s.rate, vec![noise(0.004, 2.0, 9); 2]);
+        for r in [None, Some(&room)] {
+            let (a, b) = (clean_in(&s, r, 20.0, usize::MAX / 2), clean_in(&s, r, 20.0, 500_000));
+            let worst = a.ch.iter().zip(&b.ch).flat_map(|(a, b)| a.data.iter().zip(b.data.iter()).map(|(a, b)| (a - b).abs())).fold(0f32, f32::max);
+            let quiet = db(rms(&b.ch[0].data[20_000..80_000]), rms(&s.ch[0].data[20_000..80_000]));
+            println!("worst {worst:.1e}, pause {quiet:.1} dB");
+            assert!(worst < 1e-3 && quiet < -12.0 && a.len() == s.len() && b.len() == s.len());
+        }
+    }
+    /// Needs the model.
+    #[test]
+    fn clear_voice_in_pieces() {
+        if !crate::ai::VOICE.here() {
+            return;
+        }
+        let s = crate::sound::demo(40.0);
+        let p = Progress::default();
+        let w = Way { p: &p, from: 0.0, to: 1.0 };
+        let (a, ..) = apply_in(&s, 0..s.len(), Kind::SmartVoice, &[60.0, 0.0], w, usize::MAX / 2).unwrap();
+        let (b, ..) = apply_in(&s, 0..s.len(), Kind::SmartVoice, &[60.0, 0.0], w, 1_000_000).unwrap();
+        let off: Vec<f32> = a.ch[0].data.iter().zip(b.ch[0].data.iter()).map(|(a, b)| a - b).collect();
+        println!("difference {:.1} dB", db(rms(&off), rms(&a.ch[0].data)));
+        for (i, o) in off.chunks(R as usize * 2).enumerate() { println!("{} s: {:.0} dB", i * 2, db(rms(o), rms(&a.ch[0].data))) }
+        assert!(a.len() == b.len() && db(rms(&off), rms(&a.ch[0].data)) < -30.0);
     }
 }

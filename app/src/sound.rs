@@ -31,7 +31,7 @@ impl Channel {
         Channel { data, peaks }
     }
     /// These stretches, one after the other.
-    fn joined(parts: &[&[f32]]) -> Channel {
+    pub fn joined(parts: &[&[f32]]) -> Channel {
         let mut m = Maker::new(parts.iter().map(|p| p.len()).sum());
         parts.iter().for_each(|p| m.add(p));
         m.done()
@@ -156,13 +156,17 @@ impl Sound {
         };
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
         let ch = self.ch.iter().map(|c| {
-            let mut out = vec![0.0; len];
-            let size = len.div_ceil(threads).max(1);
-            std::thread::scope(|s| for (i, part) in out.chunks_mut(size).enumerate() {
-                let one = &one;
-                s.spawn(move || one(&c.data, i * size, part));
-            });
-            Channel::new(out)
+            let mut m = Maker::new(len);
+            for from in (0..len).step_by(1 << 22) {
+                let mut out = vec![0.0; (len - from).min(1 << 22)];
+                let size = out.len().div_ceil(threads).max(1);
+                std::thread::scope(|s| for (i, part) in out.chunks_mut(size).enumerate() {
+                    let one = &one;
+                    s.spawn(move || one(&c.data, from + i * size, part));
+                });
+                m.add(&out);
+            }
+            m.done()
         });
         let marks = self.marks.iter().map(|m| m.to((m.at as u64 * rate as u64 / self.rate as u64) as usize)).collect();
         Sound { rate, ch: ch.collect(), tags: self.tags.clone(), marks: Arc::new(marks) }

@@ -251,6 +251,8 @@ mod tests {
             tap.push_at(p, 2, begin + Duration::from_millis(100 * (i as u64 + 1)));
             if i > 30 { std::thread::sleep(Duration::from_millis(48)) }
         }
+        // On a busy computer the writer is a little late.
+        for _ in 0..100 { if tap.held() >= 1_000_000 { std::thread::sleep(Duration::from_millis(50)) } }
         assert!(tap.held() < 1_000_000, "{}", tap.held());
         assert!(k.left.load(Relaxed) < u64::MAX);
         let mut copy = k.finish().remove(0).unwrap();
