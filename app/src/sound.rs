@@ -57,7 +57,29 @@ pub struct Sound {
     /// Title, artist and so on: they stay with the sound through every change.
     pub tags: Arc<Tags>,
     /// Places the user marked, in order.
-    pub marks: Arc<Vec<usize>>,
+    pub marks: Arc<Vec<Mark>>,
+}
+
+/// A place the user marked. Without a name it is called by its number.
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    pub at: usize,
+    pub name: String,
+}
+impl Mark {
+    pub fn new(at: usize) -> Mark {
+        Mark { at, name: String::new() }
+    }
+    fn to(&self, at: usize) -> Mark {
+        Mark { at, name: self.name.clone() }
+    }
+}
+#[cfg(test)]
+impl PartialEq<usize> for Mark {
+    fn eq(&self, at: &usize) -> bool {
+        self.at == *at && self.name.is_empty()
+    }
 }
 
 impl Sound {
@@ -66,6 +88,10 @@ impl Sound {
     }
     pub fn len(&self) -> usize {
         self.ch.first().map_or(0, |c| c.data.len())
+    }
+    /// The markers as files hold them: seconds and names.
+    pub fn places(&self) -> Vec<(f64, String)> {
+        self.marks.iter().map(|m| (self.seconds(m.at), m.name.clone())).collect()
     }
     pub fn seconds(&self, samples: usize) -> f64 {
         samples as f64 / self.rate as f64
@@ -138,15 +164,15 @@ impl Sound {
             });
             Channel::new(out)
         });
-        let marks = self.marks.iter().map(|m| (*m as u64 * rate as u64 / self.rate as u64) as usize).collect();
+        let marks = self.marks.iter().map(|m| m.to((m.at as u64 * rate as u64 / self.rate as u64) as usize)).collect();
         Sound { rate, ch: ch.collect(), tags: self.tags.clone(), marks: Arc::new(marks) }
     }
     pub fn part(&self, r: Range<usize>) -> Sound {
-        let marks = self.marks.iter().filter(|m| r.contains(m)).map(|m| m - r.start).collect();
+        let marks = self.marks.iter().filter(|m| r.contains(&m.at)).map(|m| m.to(m.at - r.start)).collect();
         Sound { marks: Arc::new(marks), ch: self.ch.iter().map(|c| if r == (0..self.len()) { c.clone() } else { Channel::joined(&[&c.data[r.clone()]]) }).collect(), ..self.clone() }
     }
     pub fn without(&self, r: Range<usize>) -> Sound {
-        let marks = self.marks.iter().filter(|m| !r.contains(m)).map(|m| if *m >= r.end { m - r.len() } else { *m }).collect();
+        let marks = self.marks.iter().filter(|m| !r.contains(&m.at)).map(|m| m.to(if m.at >= r.end { m.at - r.len() } else { m.at })).collect();
         Sound { marks: Arc::new(marks), ch: self.ch.iter().map(|c| Channel::joined(&[&c.data[..r.start], &c.data[r.end..]])).collect(), ..self.clone() }
     }
     /// Puts `other` in place of `r` (an empty stretch: puts it between). A missing channel is filled from the first one.
@@ -160,7 +186,7 @@ impl Sound {
             }
         });
         let old = self.marks.iter();
-        let marks = old.clone().filter(|m| **m < r.start).copied().chain(other.marks.iter().map(|m| m + r.start)).chain(old.filter(|m| **m >= r.end).map(|m| m - r.len() + other.len())).collect();
+        let marks = old.clone().filter(|m| m.at < r.start).cloned().chain(other.marks.iter().map(|m| m.to(m.at + r.start))).chain(old.filter(|m| m.at >= r.end).map(|m| m.to(m.at - r.len() + other.len()))).collect();
         Sound { ch: ch.collect(), marks: Arc::new(marks), ..self.clone() }
     }
     /// Changes the samples in `r`: `f` gets the sample and its place in the stretch, 0 to 1.
@@ -292,7 +318,7 @@ mod tests {
     }
     #[test]
     fn markers_stay_with_their_sound() {
-        let a = Sound { marks: Arc::new(vec![1, 4, 8]), ..s() };
+        let a = Sound { marks: Arc::new([1, 4, 8].map(Mark::new).to_vec()), ..s() };
         assert_eq!(*a.without(2..6).marks, [1, 4]);
         assert_eq!(*a.part(3..9).marks, [1, 5]);
         assert_eq!(*a.with(2..2, &a.part(0..3)).marks, [1, 3, 7, 11]);

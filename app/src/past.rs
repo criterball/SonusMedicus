@@ -44,7 +44,7 @@ pub struct Step {
     pub select: Range<usize>,
     rate: u32,
     tags: Arc<Tags>,
-    marks: Arc<Vec<usize>>,
+    marks: Arc<Vec<crate::sound::Mark>>,
     ch: Vec<Change>,
 }
 
@@ -182,7 +182,7 @@ mod tests {
     }
     #[test]
     fn steps_bring_everything_back_and_stay_small() {
-        let a = Sound { marks: Arc::new(vec![5, 70000]), ..crate::sound::demo(5.0) };
+        let a = Sound { marks: Arc::new([5, 70000].map(crate::sound::Mark::new).to_vec()), ..crate::sound::demo(5.0) };
         let n = a.len();
         let silent = Sound::new(44100, vec![vec![0.0; 1000]; 2]);
         // Cut, put in, replaced, at both ends, everything gone, another rate, one channel, only a marker.

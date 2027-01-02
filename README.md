@@ -5,7 +5,7 @@ Free software, GNU GPL version 3 or later. Written in Rust. For Windows 10 and 1
 
 ![The window with a made-up song](docs/screenshots/simple.png)
 
-> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.8.5), shared as it
+> **Use it at your own risk.** Data may be lost, and your computer could be damaged. This is an early version (0.9.0), shared as it
 > is, without any warranty and without support. Keep a backup of every recording and file that matters to you, and work on copies.
 > Mind your ears and your speakers: start quietly.
 
@@ -60,8 +60,12 @@ boring tasks somewhat interesting. So be excellent to each other, and party on, 
 - The automatic start takes the level **you** choose: pull the line in the live bar (or let the program decide).
 - While recording you can **hear yourself** in headphones, and music can get **softer while someone speaks**.
 - Several sounds at once, as tabs or as windows inside the program.
-- Cut, copy, paste, mix, delete, keep only this, undo and redo, zoom. Undo remembers only what a step changed, and moves old steps to
+- Cut, copy, paste, mix, delete, keep only this, undo and redo, zoom (also by pulling the edges of the frame in the small overview). Undo remembers only what a step changed, and moves old steps to
   the disk when they become too much for the memory; they vanish when the program ends.
+- **Projects**: "Save project" keeps unfinished work in one file (`.sonus`): the sound in 24 bit, markers with names, the list of songs you
+  began in "Split into songs", and the place where you were. Save as MP3 when you are finished. Undo steps are not kept. The file is a FLAC file with
+  something added: renamed to `.flac`, other players can read the sound.
+- **Markers can have names** (Shift+M); MP3, FLAC, WAV, M4A, OGG, OPUS and AIFF files keep them.
 - **Convert files**: many files, or whole folders, into another kind at once, with their titles. Every file shows whether it worked.
 - **Clean and restore**: "Fix my recording" in one go, or hiss, humming (it finds the exact place), clicks and crackle, and silence
   between words, each for itself.
@@ -95,6 +99,7 @@ Tests with real sound devices on Linux and macOS, and a few more kinds of files.
   works only on Windows and Linux.
 - Open the disk image and drag SonusMedicus onto the Applications folder in it (or to a place of your own). The app is not signed by Apple, so the first start is
   refused: open System Settings, Privacy & Security, and choose "Open Anyway".
+- There is also an installer (`.pkg`) that leads you through a few pages. It is new and has not been tried to the end yet; it is refused and allowed in the same way.
 - Settings, recordings and AI models lie in `SonusMedicusData` beside the app. If the app is in the Applications folder, they lie in
   `Library/Application Support/SonusMedicus` of your user folder.
 - macOS asks once whether the microphone and the computer's sound may be recorded. Use Cmd where this text says Ctrl.
@@ -109,7 +114,7 @@ Tests with real sound devices on Linux and macOS, and a few more kinds of files.
 - Saving M4A and reading WMA and some others uses `ffmpeg`, if it is installed.
 
 ## Building
-With a current Rust (made with 1.98): `cargo build --release` in `app`. `scripts/build-x64.sh` makes the published Windows program, `scripts/make-mac-app.sh` on a Mac the app and its disk image,
+With a current Rust (made with 1.98): `cargo build --release` in `app`. `scripts/build-x64.sh` makes the published Windows program, `scripts/make-mac-app.sh` on a Mac the app and its disk image, `scripts/make-mac-pkg.sh` the installer,
 `scripts/make-linux.sh` on Linux the .deb and the AppImage.
 `cargo test` runs the tests, `SonusMedicus --record-selftest` tests recording with a tone too quiet to hear.
 

@@ -23,6 +23,30 @@ pub struct Look {
 enum Grab {
     /// The other end stays here.
     End(usize),
+    /// The frame in the small overview. The number: how far its edge (or start) is from the mouse, in samples.
+    Frame(Part, f64),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    Left,
+    Right,
+    Middle,
+}
+
+/// What the mouse at `x` takes hold of, if the frame goes from `l` to `r`. None: beside the frame.
+fn part(x: f32, l: f32, r: f32) -> Option<Part> {
+    // In a narrow frame the middle stays free for moving it; outside, there is always room to take an edge.
+    let inside = ((r - l) / 3.0).clamp(0.0, 7.0);
+    if x >= l - 7.0 && x <= l + inside && x - l <= r - x {
+        Some(Part::Left)
+    } else if x >= r - inside && x <= r + 7.0 {
+        Some(Part::Right)
+    } else if x > l && x < r {
+        Some(Part::Middle)
+    } else {
+        None
+    }
 }
 
 impl Look {
@@ -33,6 +57,12 @@ impl Look {
         let width = width.clamp(64f64.min(len as f64), len.max(1) as f64);
         self.from = from.clamp(0.0, len as f64 - width);
         self.to = self.from + width;
+    }
+    /// One edge of the view goes to `at`, the other one stays.
+    fn pull(&mut self, left: bool, at: f64, len: usize) {
+        let least = 64f64.min(len as f64);
+        let (from, to) = if left { (at.clamp(0.0, (self.to - least).max(0.0)), self.to) } else { (self.from, at.clamp((self.from + least).min(len as f64), len as f64)) };
+        self.show(from, to - from, len);
     }
     /// The chosen part starts here; its end stays, or is the end of the sound.
     pub fn start_here(&mut self, at: usize, len: usize) {
@@ -167,6 +197,7 @@ pub fn show(ui: &mut Ui, s: &Sound, look: &mut Look, playing: bool, w: &WaveColo
         return false;
     }
     // Mouse first, so that the picture shows the new state at once.
+    let held = frame(ui, over, look, len);
     let r = ui.interact(wave, ui.id().with("wave"), Sense::click_and_drag());
     let view = (look.from, look.to);
     let screen = |i: usize| wave.left() + ((i as f64 - view.0) / (view.1 - view.0)) as f32 * wave.width();
@@ -270,12 +301,15 @@ pub fn show(ui: &mut Ui, s: &Sound, look: &mut Look, playing: bool, w: &WaveColo
         }
     }
     for (i, m) in s.marks.iter().enumerate() {
-        let x = x_of(*m as f64);
+        let x = x_of(m.at as f64);
         if wave.x_range().contains(x) {
             cut.line_segment([pos2(x, wave.top()), pos2(x, wave.bottom())], Stroke::new(1.0_f32, w.handle.gamma_multiply(0.8)));
-            let flag = Rect::from_min_size(pos2(x, wave.bottom() - 15.0), vec2(8.0 + 6.0 * (i + 1).to_string().len() as f32, 14.0));
+            let mut name: String = m.name.chars().take(28).collect();
+            if name.len() < m.name.len() { name.push('…') }
+            let text = cut.layout_no_wrap(if name.is_empty() { format!("{}", i + 1) } else { name }, if m.name.is_empty() { mono(10.0) } else { reg(11.0) }, Color32::WHITE);
+            let flag = Rect::from_min_size(pos2(x, wave.bottom() - 15.0), vec2(text.size().x + 8.0, 14.0));
             cut.rect_filled(flag, 2.0, w.handle);
-            cut.text(flag.center(), Align2::CENTER_CENTER, format!("{}", i + 1), mono(10.0), Color32::WHITE);
+            cut.galley(flag.center() - text.size() / 2.0, text, Color32::WHITE);
         }
     }
     let x = x_of(look.cursor as f64);
@@ -286,7 +320,7 @@ pub fn show(ui: &mut Ui, s: &Sound, look: &mut Look, playing: bool, w: &WaveColo
         cut.add(Shape::convex_polygon(vec![pos2(x - 7.0, wave.top()), pos2(x + 7.0, wave.top()), pos2(x, wave.top() + 9.0)], Color32::from_rgb(255, 214, 0), Stroke::NONE));
     }
 
-    // Overview: the whole sound; the lit window is what the big picture shows. Click or drag moves it.
+    // Overview: the whole sound; the lit window is what the big picture shows.
     let whole = Look { select: look.select.clone(), ..Look::all(len) };
     let ox = |i: f64| over.left() + (i / len as f64) as f32 * over.width();
     let oq = q.with_clip_rect(over);
@@ -306,14 +340,57 @@ pub fn show(ui: &mut Ui, s: &Sound, look: &mut Look, playing: bool, w: &WaveColo
         }
         oq.rect_stroke(win, 2.0, Stroke::new(1.5_f32, w.handle), egui::StrokeKind::Inside);
     }
+    // A grip on both edges; the one under the mouse is brighter.
+    let tall = (over.height() * 0.5).min(26.0);
+    for (x, side) in [(win.left() + 2.5, Part::Left), (win.right() - 2.5, Part::Right)] {
+        if win.width() >= 12.0 || held == Some(side) {
+            let on = held == Some(side);
+            let g = Rect::from_center_size(pos2(x, over.center().y), vec2(if on { 7.0 } else { 5.0 }, tall));
+            oq.rect_filled(g, 2.5, if on { w.play } else { w.handle });
+        }
+    }
     oq.line_segment([pos2(ox(look.cursor as f64), over.top()), pos2(ox(look.cursor as f64), over.bottom())], Stroke::new(1.0_f32, w.play));
     q.rect_stroke(over, 0.0, Stroke::new(1.0_f32, w.grid), egui::StrokeKind::Outside);
-    let r = ui.interact(over, ui.id().with("over"), Sense::click_and_drag());
-    if (r.dragged() || r.clicked()) && let Some(at) = r.interact_pointer_pos() {
-        let width = look.to - look.from;
-        look.show((at.x - over.left()) as f64 / over.width() as f64 * len as f64 - width / 2.0, width, len);
-    }
     play_here
+}
+
+/// The mouse in the small overview: an edge of the frame changes what the big picture shows, the middle moves it, a click
+/// beside the frame brings it there. Returns what the mouse is on or holds.
+fn frame(ui: &mut Ui, over: Rect, look: &mut Look, len: usize) -> Option<Part> {
+    let r = ui.interact(over, ui.id().with("over"), Sense::click_and_drag());
+    let x = |i: f64| over.left() + (i / len as f64) as f32 * over.width();
+    let sample = |p: f32| (p - over.left()) as f64 / over.width() as f64 * len as f64;
+    let on = |p: f32, look: &Look| part(p, x(look.from), x(look.to));
+    if r.drag_started() && let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+        let p = on(o.x, look).unwrap_or(Part::Middle);
+        let width = look.to - look.from;
+        if on(o.x, look).is_none() {
+            look.show(sample(o.x) - width / 2.0, width, len);
+        }
+        look.grab = Some(Grab::Frame(p, if p == Part::Right { look.to } else { look.from } - sample(o.x)));
+    }
+    let held = match look.grab { Some(Grab::Frame(p, off)) => Some((p, off)), _ => None };
+    if let (true, Some((p, off)), Some(at)) = (r.dragged(), held, r.interact_pointer_pos()) {
+        let to = sample(at.x) + off;
+        match p {
+            Part::Middle => look.show(to, look.to - look.from, len),
+            _ => look.pull(p == Part::Left, to, len),
+        }
+    } else if r.clicked() && let Some(at) = r.interact_pointer_pos() && on(at.x, look).is_none_or(|p| p == Part::Middle) {
+        let width = look.to - look.from;
+        look.show(sample(at.x) - width / 2.0, width, len);
+    }
+    if r.drag_stopped() {
+        look.grab = None;
+    }
+    let now = if r.dragged() { held.map(|h| h.0) } else { r.hover_pos().and_then(|h| on(h.x, look)) };
+    let all = look.to - look.from >= len as f64 - 1.0;
+    match now {
+        Some(Part::Left | Part::Right) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
+        Some(Part::Middle) if !all => ui.ctx().set_cursor_icon(if r.dragged() { CursorIcon::Grabbing } else { CursorIcon::Grab }),
+        _ => {}
+    }
+    now
 }
 
 /// The whole sound with coloured pieces, for cutting it apart. Edges can be dragged, a click puts the line. Returns the piece that was clicked.
@@ -526,5 +603,68 @@ mod tests {
         assert_eq!(l.select, 80..100);
         l.end_here(20);
         assert_eq!(l.select, 0..20);
+    }
+
+    /// Presses the mouse at `a` in the overview and pulls it to `b` (shares of its width). Returns the mouse cursor before pressing.
+    fn pull(look: &mut Look, a: f32, b: f32) -> CursorIcon {
+        let s = Sound::new(1000, vec![vec![0.1; 100_000]]);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &crate::theme::palette("dark"), 1.0, 1.0);
+        let w = crate::theme::wave("");
+        let mut cursor = CursorIcon::Default;
+        // The overview as the picture lays it out in this window: 40 from the left, 2 from the right, near the bottom.
+        let at = |k: f32| pos2(40.0 + k * 958.0, 580.0);
+        let b_ = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let (a, b) = (at(a), at(b));
+        let steps = [vec![], vec![egui::Event::PointerMoved(a)], vec![], vec![b_(a, true)], vec![egui::Event::PointerMoved(a.lerp(b, 0.5))], vec![egui::Event::PointerMoved(b)], vec![], vec![b_(b, false)], vec![]];
+        for (i, events) in steps.into_iter().enumerate() {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0))), time: Some(i as f64 * 0.3), events, focused: true, ..Default::default() };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| { show(ui, &s, look, false, &w, true); });
+            });
+            if i == 2 { cursor = out.platform_output.cursor_icon }
+        }
+        cursor
+    }
+    #[test]
+    fn the_frame_is_pulled_at_its_edges() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 250.0, "{a} instead of {b}");
+        let start = || Look { from: 40_000.0, to: 60_000.0, ..Look::all(100_000) };
+        // Left edge out and in, right edge out and in: the other one stays.
+        for (a, b, from, to) in [(0.4, 0.2, 20_000.0, 60_000.0), (0.4, 0.5, 50_000.0, 60_000.0), (0.6, 0.9, 40_000.0, 90_000.0), (0.6, 0.5, 40_000.0, 50_000.0)] {
+            let mut l = start();
+            assert_eq!(pull(&mut l, a, b), CursorIcon::ResizeHorizontal);
+            near(l.from, from);
+            near(l.to, to);
+            assert!(l.grab.is_none() && l.select.is_empty());
+        }
+        // Beyond the other edge and beyond the sound: it stops there.
+        let mut l = start();
+        pull(&mut l, 0.4, 0.95);
+        assert_eq!((l.from, l.to), (59_936.0, 60_000.0));
+        let mut l = start();
+        pull(&mut l, 0.6, 1.02);
+        assert_eq!((l.from, l.to), (40_000.0, 100_000.0));
+        // The middle moves the frame, without a jump, and the width stays.
+        let mut l = start();
+        assert_eq!(pull(&mut l, 0.55, 0.65), CursorIcon::Grab);
+        near(l.from, 50_000.0);
+        assert!((l.to - l.from - 20_000.0).abs() < 0.01);
+        // Everything is shown: the edge of the overview can be pulled in.
+        let mut l = Look::all(100_000);
+        assert_eq!(pull(&mut l, 0.0, 0.3), CursorIcon::ResizeHorizontal);
+        near(l.from, 30_000.0);
+        assert_eq!(l.to, 100_000.0);
+    }
+    #[test]
+    fn a_narrow_frame_has_both_edges_and_a_middle() {
+        for wide in [0.5f32, 2.0, 6.0, 15.0, 300.0] {
+            let (l, r) = (100.0, 100.0 + wide);
+            assert_eq!(part(l - 4.0, l, r), Some(Part::Left));
+            assert_eq!(part(r + 4.0, l, r), Some(Part::Right));
+            assert_eq!(part(l - 9.0, l, r), None);
+            assert_eq!(part(r + 9.0, l, r), None);
+            if wide > 5.0 { assert_eq!(part((l + r) / 2.0, l, r), Some(Part::Middle)) }
+        }
     }
 }

@@ -98,18 +98,31 @@ fn save_options(ui: &mut Ui, p: &Palette, o: &mut Options, s: Option<&crate::sou
 }
 
 fn window(ctx: &egui::Context, p: &Palette, icon: &str, title: &str, width: f32, body: impl FnOnce(&mut Ui)) -> bool {
-    window_above(ctx, p, icon, title, width, 0.0, body)
+    window_above(ctx, p, icon, title, width, 0.0, Some(true), body)
 }
 
-/// The same, leaving so much free at the bottom of the program.
-fn window_above(ctx: &egui::Context, p: &Palette, icon: &str, title: &str, width: f32, free: f32, body: impl FnOnce(&mut Ui)) -> bool {
+/// Whether the X of the window was pressed just now.
+fn crossed(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("crossed"))).is_some()
+}
+
+/// The same, leaving so much free at the bottom of the program. `cross`: the X at the top; None: there is none, false: not now.
+#[allow(clippy::too_many_arguments)]
+fn window_above(ctx: &egui::Context, p: &Palette, icon: &str, title: &str, width: f32, free: f32, cross: Option<bool>, body: impl FnOnce(&mut Ui)) -> bool {
     let room = ctx.content_rect();
     let id = egui::Id::new("dialog");
     let high = room.height() - free - if free > 0.0 { 100.0 } else { 130.0 };
     let place = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -free / 2.0));
     let r = egui::Modal::new(id).area(place).frame(egui::Frame::new().fill(p.card).stroke(egui::Stroke::new(1.0_f32, p.border_strong)).corner_radius(10.0).inner_margin(16.0)).show(ctx, |ui| {
         ui.set_width(width.min(room.width() - 60.0));
-        ui.label(RichText::new(format!("{icon}  {title}")).font(semibold(18.0)));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{icon}  {title}")).font(semibold(18.0)));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| if let Some(on) = cross {
+                let r = crate::widgets::icon(ui, p, icons::X, p.text, 28.0, on, if on { "Close this window" } else { "Press Stop first" });
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("cross at"), r.rect));
+                if r.clicked() { ctx.data_mut(|d| d.insert_temp(egui::Id::new("crossed"), true)) }
+            });
+        });
         ui.add_space(4.0);
         egui::ScrollArea::vertical().max_height(high).min_scrolled_height(high).show(ui, body);
     });
@@ -122,7 +135,7 @@ const DUDES: &str = "So be excellent to each other, and party on, dudes!";
 
 /// Once, before anything else. Only "I agree" leads on.
 fn welcome(a: &mut App, ctx: &egui::Context, p: &Palette) {
-    window(ctx, p, icons::WARNING, "Please read this first", 540.0, |ui| {
+    window_above(ctx, p, icons::WARNING, "Please read this first", 540.0, 0.0, None, |ui| {
         ui.label(RichText::new(RISK).font(semibold(14.5)).color(p.caution));
         ui.add_space(8.0);
         for t in ["It is shared as it is, without any warranty and without support, and it can contain mistakes.",
@@ -306,9 +319,43 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
                         keep = false;
                     }
                     if ui.button("Cancel").clicked() { keep = false }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| if ui.button(format!("{}  Not finished? Save project", icons::SAVE)).on_hover_text("Full quality, with named markers and your list of songs, to go on another day").clicked() {
+                        a.save_project(ctx, false);
+                        keep = false;
+                    });
                 });
             });
         }),
+        Dialog::Marks(l) => { window(ctx, p, icons::MARK, "Names of the markers", 560.0, |ui| {
+            ui.label(RichText::new("The names go into the project, and into MP3, FLAC, WAV and the other kinds as well. Split into songs takes them as titles.").font(reg(12.5)).color(p.text_muted));
+            ui.add_space(6.0);
+            let rate = a.docs.get(a.now).map_or(44100, |d| d.sound.rate) as f64;
+            let (mut away, mut go) = (None, None);
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 260.0).max(90.0)).show(ui, |ui| egui::Grid::new("marks").num_columns(4).spacing(vec2(10.0, 6.0)).show(ui, |ui| for (i, m) in l.iter_mut().enumerate() {
+                ui.label(RichText::new(format!("{}", i + 1)).font(semibold(13.0)));
+                if ui.button(RichText::new(picture::clock(m.at as f64 / rate, 1)).font(mono(12.5))).on_hover_text("Put the yellow line there").clicked() { go = Some(m.at) }
+                ui.add(egui::TextEdit::singleline(&mut m.name).min_size(vec2(360.0, 0.0)).desired_width(360.0).hint_text(format!("Marker {}", i + 1)));
+                if ui.button(icons::TRASH).on_hover_text("Take this marker away").clicked() { away = Some(i) }
+                ui.end_row();
+            }));
+            if let Some(i) = away { l.remove(i); }
+            if let (Some(at), Some(d)) = (go, a.docs.get_mut(a.now)) {
+                d.look.cursor = at.min(d.sound.len());
+                let width = d.look.to - d.look.from;
+                if !(d.look.from..d.look.to).contains(&(at as f64)) { d.look.show(at as f64 - width / 2.0, width, d.sound.len()) }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ok_button(ui, p, !a.docs.is_empty(), "OK") {
+                    a.set_marks(std::mem::take(l));
+                    keep = false;
+                }
+                if ui.button("Cancel").clicked() { keep = false }
+            }));
+            });
+            // A click beside the window must not throw away the typed names.
+            false
+        }
         Dialog::Raw { path, how } => {
             let mut go = false;
             let closed = window(ctx, p, icons::HELP, "What is this file?", 520.0, |ui| {
@@ -352,8 +399,9 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
             let q = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("rising")));
             rising::show(&q, area, &r.risings(), if r.since.is_some() { r.seconds() } else { 0.0 }, &r.marks, says, r.paused(), p, &theme::wave(&a.set.theme));
             // A click beside the window does not close this one: too easy to lose the choice.
-            let closed = esc & window_above(ctx, p, icons::MIC, "Record", 780.0, strip, |ui| record(ui, p, r, &mut keep, &mut done, &mut a.set.record, &a.set.lamp, &mut a.set.visual));
+            let closed = esc & window_above(ctx, p, icons::MIC, "Record", 780.0, strip, Some(r.since.is_none()), |ui| record(ui, p, r, &mut keep, &mut done, &mut a.set.record, &a.set.lamp, &mut a.set.visual));
             let running = r.since.is_some();
+            keep &= !crossed(ctx);
             if done {
                 a.recorded(ctx);
                 keep = false;
@@ -407,12 +455,14 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
                 });
             });
             (a.set.split, a.set.save) = (way, o);
+            if let Some(d) = a.docs.iter_mut().find(|d| d.id == s.id) { d.keep_list(s) }
             match want {
                 Want::Nothing => {}
                 Want::Folder => a.ask_folder(ctx),
                 Want::Save => a.save_pieces(ctx, s),
                 Want::Open => { a.open_pieces(s); keep = false }
                 Want::Close => keep = false,
+                Want::Project => a.save_project(ctx, false),
             }
             // A click beside the window must not throw away the typed titles.
             false
@@ -482,10 +532,14 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
             }));
         }),
         Dialog::Leave { quit } => window(ctx, p, icons::WARNING, "Not saved yet", 460.0, |ui| {
-            let names: Vec<&str> = if *quit { a.docs.iter().filter(|d| d.changed).map(|d| d.name.as_str()).collect() } else { vec![&a.docs[a.now].name] };
+            let names: Vec<&str> = if *quit { a.docs.iter().filter(|d| d.unsaved()).map(|d| d.name.as_str()).collect() } else { vec![&a.docs[a.now].name] };
             ui.label(format!("Your changes are lost if you close now: {}", names.join(", ")));
             ui.add_space(10.0);
             let (mut save, mut drop) = (false, false);
+            if !*quit && ui.button(format!("{}  Not finished? Save project", icons::SAVE)).on_hover_text("Full quality, with named markers and your list of songs, to go on another day").clicked() {
+                a.save_project(ctx, false);
+                keep = false;
+            }
             ui.horizontal(|ui| {
                 drop = ui.button(RichText::new("Close without saving").color(p.bad)).clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -517,6 +571,7 @@ pub fn show(a: &mut App, ctx: &egui::Context, p: &Palette) {
         }),
         Dialog::Settings => window(ctx, p, icons::SETTINGS, "Settings", 600.0, |ui| settings(a, ui, p, &mut keep)),
     };
+    keep &= !crossed(ctx);
     if next_save {
         a.dialog = Dialog::Save;
     } else if keep && !outside {

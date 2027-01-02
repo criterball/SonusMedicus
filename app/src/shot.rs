@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn every_page_draws() {
         std::thread::scope(|s| {
-            for dialog in ["", "welcome", "settings", "save", "about", "effect:Equalizer", "effect:Hiss", "effect:SplitParts", "record", "recording", "toolbar", "raw", "tags", "rescue", "record-options", "split"] {
+            for dialog in ["", "welcome", "settings", "save", "about", "effect:Equalizer", "effect:Hiss", "effect:SplitParts", "record", "recording", "toolbar", "raw", "tags", "marks", "rescue", "record-options", "split"] {
                 s.spawn(move || {
                     for (full, letters, size) in [(false, 1.0, [1280.0, 800.0]), (true, 1.4, [860.0, 600.0])] {
                         for start in [true, false] {
@@ -86,5 +86,24 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Every window has an X at its top right that goes back to the main page; a running recording must be stopped first.
+    #[test]
+    fn every_window_has_an_x() {
+        use crate::app::Dialog;
+        for (dialog, goes) in [("record", true), ("recording", false), ("split", true), ("marks", true), ("save", true), ("settings", true), ("convert", true), ("tags", true), ("about", true), ("effect:Hiss", true)] {
+            let ctx = egui::Context::default();
+            let mut a = App::new(&ctx, StartOptions { demo: true, full: Some(false), letters: Some(1.0), dialog: dialog.into(), test: true, ..Default::default() });
+            let mut run = |events: Vec<Vec<egui::Event>>| for ev in events {
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))), events: ev, max_texture_side: Some(8192), focused: true, ..Default::default() };
+                let _ = ctx.run(raw, |ctx| a.frame(ctx));
+            };
+            run(vec![vec![]; 6]);
+            let at: Rect = ctx.data(|d| d.get_temp(egui::Id::new("cross at"))).expect("no X");
+            assert!(at.width() > 20.0 && at.center().x > 640.0 && at.max.x < 1280.0 && at.min.y > 0.0, "{dialog}: {at:?}");
+            run(click(at.center().into()));
+            assert_eq!(matches!(a.dialog, Dialog::None), goes, "{dialog}");
+        }
     }
 }

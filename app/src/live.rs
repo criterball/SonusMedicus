@@ -318,14 +318,14 @@ pub struct Track {
 }
 
 /// Every sample by itself; the first number is its place.
-fn each(s: &Sound, f: impl Fn(usize, f32) -> f32) -> Sound {
+pub fn each(s: &Sound, f: impl Fn(usize, f32) -> f32) -> Sound {
     let ch = s.ch.iter().map(|c| { let mut m = Maker::new(s.len()); m.add_each(c.data.iter().enumerate().map(|(i, v)| f(i, *v))); m.done() }).collect();
     Sound { ch, ..Sound::new(s.rate, vec![]) }
 }
 
 pub fn finish(list: Vec<Track>, o: &Options, separate: bool, marks: &[f64]) -> Option<Vec<Made>> {
     let up = |s: &Sound, db: f32| if db == 0.0 { s.clone() } else { each(s, |_, v| v * from_db(db)) };
-    let mark = |mut s: Sound| { s.marks = std::sync::Arc::new(marks.iter().map(|t| (t * s.rate as f64) as usize).filter(|m| *m < s.len()).collect()); s };
+    let mark = |mut s: Sound| { s.marks = std::sync::Arc::new(marks.iter().map(|t| (t * s.rate as f64) as usize).filter(|m| *m < s.len()).map(crate::sound::Mark::new).collect()); s };
     let mut levels: Vec<Sound> = list.iter().map(|t| up(&t.sound, t.gain)).collect();
     let duck = o.duck > 0.0 && list.iter().any(|t| t.mic) && list.iter().any(|t| !t.mic);
     if duck {
@@ -399,7 +399,8 @@ mod tests {
         let x: Vec<f32> = [tone(300.0, 0.5, 3.0), tone(300.0, 0.05, 3.0)].concat().iter().zip(tone(25.0, 0.2, 6.0)).map(|(a, b)| a + b).collect();
         let s = Sound::new(R, vec![x.clone()]);
         let m = finish(vec![track("Mic", s, 0.0)], &Options { noise: 0.0, ..Options::default().preset("Voice") }, false, &[1.0, 99.0]).unwrap();
-        assert_eq!((m.len(), &**m[0].raw.ch[0].data, &**m[0].raw.marks), (1, &x[..], &[8000][..]));
+        assert_eq!((m.len(), &**m[0].raw.ch[0].data), (1, &x[..]));
+        assert_eq!(*m[0].raw.marks, [8000]);
         let d = &m[0].done.as_ref().unwrap().ch[0].data;
         let (l, q) = (top(&d[16000..23000]), top(&d[40000..47000]));
         eprintln!("loud {l:.3}, quiet {q:.3}");

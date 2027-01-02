@@ -199,7 +199,7 @@ fn apply_in(s: &Sound, part: Range<usize>, kind: Kind, v: &[f32], p: &Progress, 
     let end = part.start + o.new.first().map_or(0, Vec::len);
     // Markers inside move along when the stretch becomes longer or shorter.
     let k = (end - part.start) as f64 / part.len().max(1) as f64;
-    let marks = s.marks.iter().filter(|m| part.contains(m)).map(|m| ((m - part.start) as f64 * k) as usize).collect();
+    let marks = s.marks.iter().filter(|m| part.contains(&m.at)).map(|m| crate::sound::Mark { at: ((m.at - part.start) as f64 * k) as usize, name: m.name.clone() }).collect();
     let mut new = s.with(part.clone(), &Sound { marks: std::sync::Arc::new(marks), ..Sound::new(s.rate, o.new) });
     if o.tail.iter().any(|t| !t.is_empty()) {
         let ch = new.ch.iter().zip(&o.tail).map(|(c, t)| {

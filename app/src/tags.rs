@@ -1,10 +1,23 @@
 //! Title, artist and the rest of what a file says about itself, and how each kind of file writes it down.
 
+use crate::sound::Mark;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{Metadata, MetadataReader, MetadataRevision, RawValue, StandardTag, StandardVisualKey};
 use symphonia::default::meta::Id3v2Reader;
+
+/// A marker as files hold it: seconds, and a name if it has one.
+pub type Place = (f64, String);
+
+/// Every file wants a name; "Marker 3" is none for us.
+fn label(i: usize, name: &str) -> String {
+    if name.is_empty() { format!("Marker {}", i + 1) } else { name.into() }
+}
+fn own_name(v: &str) -> String {
+    let v = v.trim_matches(['\0', ' ']);
+    if v.strip_prefix("Marker ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) { String::new() } else { v.into() }
+}
 
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Tags {
@@ -187,7 +200,7 @@ impl Tags {
     }
 
     /// WAV and AIFF files often have their lists after the sound, where the library does not look.
-    pub fn collect_chunks(&mut self, f: &mut File, marks: &mut Vec<f64>) -> std::io::Result<()> {
+    pub fn collect_chunks(&mut self, f: &mut File, marks: &mut Vec<Place>) -> std::io::Result<()> {
         let len = f.metadata()?.len();
         let mut h = [0u8; 12];
         f.seek(SeekFrom::Start(0))?;
@@ -196,6 +209,8 @@ impl Tags {
         let number = |b: &[u8]| { let b = b[..4].try_into().unwrap(); (if wav { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }) as u64 };
         let mut at = 12;
         let mut rate = 0;
+        // WAV: number, place and name of the markers; the names come in a list of their own.
+        let (mut cues, mut called) = (vec![], vec![]);
         while at + 8 <= len {
             f.seek(SeekFrom::Start(at))?;
             f.read_exact(&mut h[..8])?;
@@ -208,7 +223,7 @@ impl Tags {
             if wav && id == *b"cue " && rate > 0 && size < 1 << 20 && at + 8 + size <= len {
                 let mut b = vec![0; size as usize];
                 f.read_exact(&mut b)?;
-                marks.extend(b.get(4..).unwrap_or(&[]).chunks_exact(24).map(|c| number(&c[20..]) as f64 / rate as f64));
+                cues.extend(b.get(4..).unwrap_or(&[]).chunks_exact(24).map(|c| (number(c), number(&c[20..]) as f64 / rate as f64)));
             }
             if (id == *b"id3 " || id == *b"list") && size < 32 << 20 && at + 8 + size <= len {
                 let mut b = vec![0; size as usize];
@@ -218,6 +233,17 @@ impl Tags {
                     let s = MediaSourceStream::new(Box::new(std::io::Cursor::new(b)), Default::default());
                     if let Ok(m) = Id3v2Reader::try_new(s, Default::default()).and_then(|mut r| r.read_all()) {
                         self.take(&m.revision);
+                    }
+                } else if wav && b.starts_with(b"adtl") {
+                    let mut k = 4;
+                    while k + 12 <= b.len() {
+                        let n = number(&b[k + 4..]) as usize;
+                        let Some(v) = b.get(k + 8..k + 8 + n) else { break };
+                        if &b[k..k + 4] == b"labl" && n > 4 {
+                            let w = v[4..].split(|c| *c == 0).next().unwrap_or(&[]);
+                            called.push((number(v), String::from_utf8(w.to_vec()).unwrap_or_else(|_| w.iter().map(|c| *c as char).collect())));
+                        }
+                        k += 8 + n.next_multiple_of(2);
                     }
                 } else if wav && b.starts_with(b"INFO") {
                     let mut k = 4;
@@ -237,11 +263,12 @@ impl Tags {
             }
             at += 8 + size + size % 2;
         }
+        marks.extend(cues.into_iter().map(|(id, t)| (t, called.iter().find(|c| c.0 == id).map_or(String::new(), |c| own_name(&c.1)))));
         Ok(())
     }
 
     /// The list MP3, WAV and AIFF files carry (ID3 version 2.3: the one every player reads).
-    pub fn id3(&self, marks: &[f64]) -> Vec<u8> {
+    pub fn id3(&self, marks: &[Place]) -> Vec<u8> {
         let mut b = vec![];
         let wide = |s: &str| -> Vec<u8> { [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect() };
         let mut put = |id: &[u8; 4], body: Vec<u8>| {
@@ -259,10 +286,10 @@ impl Tags {
         if !self.comment.is_empty() {
             put(b"COMM", [b"\x01eng".to_vec(), wide(""), vec![0, 0], wide(&self.comment)].concat());
         }
-        for (i, t) in marks.iter().enumerate() {
-            let name = [vec![1], wide(&format!("Marker {}", i + 1))].concat();
+        for (i, (t, name)) in marks.iter().enumerate() {
+            let name = [vec![1], wide(&label(i, name))].concat();
             let ms = |t: f64| big((t * 1000.0).round() as usize);
-            let end = marks.get(i + 1).copied().unwrap_or(t + 1.0);
+            let end = marks.get(i + 1).map_or(t + 1.0, |m| m.0);
             put(b"CHAP", [format!("m{i}\0").as_bytes(), &ms(*t), &ms(end), &[0xFF; 8], b"TIT2", &big(name.len()), &[0, 0], &name].concat());
         }
         if let Some((kind, data)) = &self.cover {
@@ -292,12 +319,12 @@ impl Tags {
     }
 
     /// Names and values as in FLAC, OGG and OPUS files, without the picture.
-    pub fn names(&self, marks: &[f64]) -> Vec<(String, String)> {
+    pub fn names(&self, marks: &[Place]) -> Vec<(String, String)> {
         [("TITLE", &self.title), ("ARTIST", &self.artist), ("ALBUM", &self.album), ("ALBUMARTIST", &self.album_artist), ("COMPOSER", &self.composer), ("DATE", &self.year), ("TRACKNUMBER", &self.track), ("GENRE", &self.genre), ("COMMENT", &self.comment)]
             .into_iter().filter(|v| !v.1.is_empty()).map(|(k, v)| (k.to_string(), v.clone()))
-            .chain(marks.iter().enumerate().flat_map(|(i, t)| {
+            .chain(marks.iter().enumerate().flat_map(|(i, (t, name))| {
                 let (k, ms) = (format!("CHAPTER{:03}", i + 1), (t * 1000.0).round() as u64);
-                [(k.clone(), format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)), (k + "NAME", format!("Marker {}", i + 1))]
+                [(k.clone(), format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)), (k + "NAME", label(i, name))]
             })).collect()
     }
 
@@ -323,7 +350,7 @@ impl Tags {
     }
 
     /// The blocks that follow the first one of a FLAC file; the last one is marked as the last.
-    pub fn flac(&self, marks: &[f64]) -> Vec<u8> {
+    pub fn flac(&self, marks: &[Place]) -> Vec<u8> {
         let maker = crate::NAME.as_bytes();
         let names = self.names(marks);
         let mut list = vec![];
@@ -343,7 +370,7 @@ impl Tags {
     }
 
     /// The list of an M4A file.
-    fn m4a(&self, marks: &[f64], more: &[u8]) -> Vec<u8> {
+    fn m4a(&self, marks: &[Place], more: &[u8]) -> Vec<u8> {
         let item = |id: &[u8], kind: usize, body: &[u8]| cell(id, &cell(b"data", &[&big(kind)[..], &[0; 4], body].concat()));
         let mut l = vec![];
         for (id, v) in [(b"\xA9nam", &self.title), (b"\xA9ART", &self.artist), (b"\xA9alb", &self.album), (b"aART", &self.album_artist), (b"\xA9wrt", &self.composer), (b"\xA9day", &self.year), (b"\xA9gen", &self.genre), (b"\xA9cmt", &self.comment)] {
@@ -362,8 +389,10 @@ impl Tags {
         // Places: at most 255, in ten-millionths of a second.
         let n = marks.len().min(255);
         let mut c = vec![1, 0, 0, 0, 0, 0, 0, 0, n as u8];
-        for (i, t) in marks[..n].iter().enumerate() {
-            let name = format!("Marker {}", i + 1);
+        for (i, (t, name)) in marks[..n].iter().enumerate() {
+            let mut name = label(i, name);
+            // One byte tells the length.
+            while name.len() > 255 { name.pop(); }
             c.extend(((t * 1e7).round() as u64).to_be_bytes());
             c.push(name.len() as u8);
             c.extend(name.as_bytes());
@@ -374,7 +403,7 @@ impl Tags {
 
     /// Puts the list into a finished M4A file: the index is written anew at the end, and the old one becomes empty space.
     /// So no sound moves, and no address in the file changes.
-    pub fn into_m4a(&self, f: &mut File, marks: &[f64]) -> std::io::Result<()> {
+    pub fn into_m4a(&self, f: &mut File, marks: &[Place]) -> std::io::Result<()> {
         if self.is_empty() && marks.is_empty() {
             return Ok(());
         }
@@ -433,7 +462,7 @@ fn chapter(line: &str) -> Option<f64> {
 }
 
 /// The places an ID3 list names.
-fn id3_marks(b: &[u8], marks: &mut Vec<f64>) {
+fn id3_marks(b: &[u8], marks: &mut Vec<Place>) {
     let packed = |b: &[u8]| b.iter().fold(0usize, |n, v| n << 7 | (*v & 0x7F) as usize);
     let plain = |b: &[u8]| b.iter().fold(0usize, |n, v| n << 8 | *v as usize);
     // Only the simple form: no scrambling, no extra head.
@@ -446,25 +475,40 @@ fn id3_marks(b: &[u8], marks: &mut Vec<f64>) {
         let n = if b[3] == 4 { packed(&b[at + 4..at + 8]) } else { plain(&b[at + 4..at + 8]) };
         let Some(body) = b.get(at + 10..at + 10 + n) else { return };
         if &b[at..at + 4] == b"CHAP" && let Some(z) = body.iter().position(|v| *v == 0) && let Some(t) = body.get(z + 1..z + 5) {
-            marks.push(plain(t) as f64 / 1000.0);
+            // Inside it, after four numbers, its own title.
+            let name = body.get(z + 17..).filter(|f| f.starts_with(b"TIT2")).and_then(|f| {
+                let n = if b[3] == 4 { packed(&f.get(4..8)?[..]) } else { plain(&f.get(4..8)?[..]) };
+                let v = f.get(10..10usize.checked_add(n)?)?;
+                let (kind, v) = v.split_first()?;
+                Some(match kind {
+                    1 | 2 => {
+                        let small = *kind == 1 && !v.starts_with(&[0xFE, 0xFF]);
+                        let v = v.strip_prefix(&[0xFF, 0xFE]).or(v.strip_prefix(&[0xFE, 0xFF])).unwrap_or(v);
+                        String::from_utf16_lossy(&v.as_chunks::<2>().0.iter().map(|c| if small { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) }).collect::<Vec<_>>())
+                    }
+                    3 => String::from_utf8_lossy(v).into_owned(),
+                    _ => v.iter().map(|c| *c as char).collect(),
+                })
+            });
+            marks.push((plain(t) as f64 / 1000.0, own_name(&name.unwrap_or_default())));
         }
         at += 10 + n;
     }
 }
 
 /// The chapters the library has found.
-pub fn chapters(g: &symphonia::core::meta::ChapterGroup, marks: &mut Vec<f64>) {
+pub fn chapters(g: &symphonia::core::meta::ChapterGroup, marks: &mut Vec<Place>) {
     use symphonia::core::meta::ChapterGroupItem as Item;
     for i in &g.items {
         match i {
             Item::Group(g) => chapters(g, marks),
-            Item::Chapter(c) => marks.push(c.start_time.as_secs_f64()),
+            Item::Chapter(c) => marks.push((c.start_time.as_secs_f64(), c.tags.iter().find_map(|t| if let Some(StandardTag::ChapterTitle(v)) = &t.std { Some(own_name(v)) } else { None }).unwrap_or_default())),
         }
     }
 }
 
 /// Markers which the library passes over: MP3, FLAC and M4A.
-pub fn more_marks(f: &mut File, marks: &mut Vec<f64>) -> std::io::Result<()> {
+pub fn more_marks(f: &mut File, marks: &mut Vec<Place>) -> std::io::Result<()> {
     let len = f.metadata()?.len();
     let mut h = [0u8; 10];
     f.seek(SeekFrom::Start(0))?;
@@ -487,8 +531,13 @@ pub fn more_marks(f: &mut File, marks: &mut Vec<f64>) -> std::io::Result<()> {
                 let size = |k: usize| b.get(k..k + 4).map(|v| u32::from_le_bytes(v.try_into().unwrap()) as usize);
                 let mut k = size(0).unwrap_or(0) + 8;
                 while let Some(line) = size(k).and_then(|n| b.get(k + 4..k + 4 + n)) {
-                    marks.extend(chapter(&String::from_utf8_lossy(line)));
-                    k += 4 + line.len();
+                    let line = String::from_utf8_lossy(line);
+                    marks.extend(chapter(&line).map(|t| (t, String::new())));
+                    // Its name follows right after it.
+                    if let (Some((k, v)), Some(m)) = (line.split_once('='), marks.last_mut()) && k.to_uppercase().strip_prefix("CHAPTER").is_some_and(|k| k.strip_suffix("NAME").is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))) {
+                        m.1 = own_name(v);
+                    }
+                    k += 4 + size(k).unwrap_or(0);
                 }
             }
             if h[0] > 127 {
@@ -521,7 +570,8 @@ pub fn more_marks(f: &mut File, marks: &mut Vec<f64>) -> std::io::Result<()> {
                     f.read_exact(&mut b)?;
                     let mut k = 9;
                     while let (Some(t), Some(n)) = (b.get(k..k + 8), b.get(k + 8)) {
-                        marks.push(u64::from_be_bytes(t.try_into().unwrap()) as f64 / 1e7);
+                        let name = b.get(k + 9..k + 9 + *n as usize).map(|v| own_name(&String::from_utf8_lossy(v)));
+                        marks.push((u64::from_be_bytes(t.try_into().unwrap()) as f64 / 1e7, name.unwrap_or_default()));
                         k += 9 + *n as usize;
                     }
                     break;
@@ -534,15 +584,25 @@ pub fn more_marks(f: &mut File, marks: &mut Vec<f64>) -> std::io::Result<()> {
 }
 
 /// The markers of a WAV file.
-pub fn cue(marks: &[usize]) -> Vec<u8> {
+pub fn cue(marks: &[Mark]) -> Vec<u8> {
     if marks.is_empty() {
         return vec![];
     }
     let mut b = little(marks.len()).to_vec();
     for (i, m) in marks.iter().enumerate() {
-        b.extend([&little(i + 1)[..], &little(*m), b"data", &[0; 8], &little(*m)].concat());
+        b.extend([&little(i + 1)[..], &little(m.at), b"data", &[0; 8], &little(m.at)].concat());
     }
     b
+}
+
+/// Their names, for those that have one.
+pub fn cue_names(marks: &[Mark]) -> Vec<u8> {
+    let l: Vec<u8> = marks.iter().enumerate().filter(|m| !m.1.name.is_empty()).flat_map(|(i, m)| {
+        let mut b = [b"labl", &little(m.name.len() + 5)[..], &little(i + 1), m.name.as_bytes(), &[0]].concat();
+        b.resize(b.len().next_multiple_of(2), 0);
+        b
+    }).collect();
+    if l.is_empty() { l } else { [&b"adtl"[..], &l].concat() }
 }
 
 #[cfg(test)]

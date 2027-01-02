@@ -19,6 +19,7 @@ mod meter;
 mod past;
 mod picture;
 mod player;
+mod project;
 mod old;
 mod record;
 mod rising;

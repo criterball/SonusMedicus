@@ -45,7 +45,7 @@ pub struct StartOptions {
 /// One open sound with everything that can be undone.
 pub struct Doc {
     /// Different for every sound opened in this run.
-    id: usize,
+    pub id: usize,
     pub name: String,
     pub sound: Sound,
     pub look: Look,
@@ -53,13 +53,31 @@ pub struct Doc {
     pub changed: bool,
     /// Safety copies of a recording that is not saved yet.
     kept: Vec<Arc<Kept>>,
+    /// Its project file, if it has one.
+    pub project: Option<PathBuf>,
+    /// The list of songs the user has begun, and whether it is saved nowhere.
+    pub split: Option<crate::split::Work>,
+    pub listed: bool,
     undo: Vec<Step>,
     redo: Vec<Step>,
 }
 
 impl Doc {
     pub fn new(name: &str, sound: Sound) -> Doc {
-        Doc { id: 0, name: name.into(), look: Look::all(sound.len()), sound, changed: false, kept: vec![], undo: vec![], redo: vec![] }
+        Doc { id: 0, name: name.into(), look: Look::all(sound.len()), sound, changed: false, kept: vec![], project: None, split: None, listed: false, undo: vec![], redo: vec![] }
+    }
+    /// Something would be lost if it were closed now.
+    pub fn unsaved(&self) -> bool {
+        self.changed || self.listed
+    }
+    /// What the window for splitting holds now.
+    pub fn keep_list(&mut self, s: &crate::split::Split) {
+        let w = s.touched();
+        // Once there is a list, going back to the first state is a change as well.
+        let w = if self.split.is_some() { Some(s.work()) } else { w };
+        if w != self.split {
+            (self.split, self.listed) = (w, true);
+        }
     }
     /// The chosen part, or everything when nothing is chosen.
     pub fn part(&self) -> Range<usize> {
@@ -94,6 +112,15 @@ impl Doc {
         }
         self.fit();
     }
+}
+
+/// The chosen name with the right ending. Adding it must not hit a file the user was not asked about.
+fn with_end(path: &std::path::Path, end: &str) -> Result<PathBuf, String> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(end)) {
+        return Ok(path.into());
+    }
+    let path = { let mut n = path.as_os_str().to_os_string(); n.push(format!(".{end}")); PathBuf::from(n) };
+    if path.exists() { Err(format!("There is already a file with the name {}. Nothing was changed; choose another name.", path.display())) } else { Ok(path) }
 }
 
 /// The result of an edit, before the window takes it over.
@@ -160,7 +187,7 @@ pub enum Arrange { Overlap, Columns, Rows }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
     Open, Fix, Convert, New, Save, Close, Undo, Redo, Cut, Copy, Paste, PasteNew, Mix, Delete, Trim, SelectAll, SelectNone,
-    ZoomAll, ZoomIn, ZoomOut, ZoomSelect, Play, PlayPart, Stop, Start, End, Back, Forward, Record, Loop,
+    Project, ProjectAs, Marks, ZoomAll, ZoomIn, ZoomOut, ZoomSelect, Play, PlayPart, Stop, Start, End, Back, Forward, Record, Loop,
     Settings, About, Demo, Simple, Full, Quit, Fx(Kind), Tabs, Windows(Arrange), Toolbar, Tags, Mark, NextMark, LastMark, Split,
 }
 
@@ -178,6 +205,8 @@ pub enum Dialog {
     Toolbar { row: usize },
     /// Recordings that were not saved when the program ended: with their lengths in seconds.
     Rescue(Vec<(Kept, f64)>),
+    /// The markers and their names.
+    Marks(Vec<crate::sound::Mark>),
     /// Title, artist and so on.
     Tags(crate::tags::Tags),
     /// One recording, many files.
@@ -316,6 +345,11 @@ impl App {
         a.dialog = match o.dialog.as_str() {
             "settings" => Dialog::Settings,
             "save" => Dialog::Save,
+            "marks" | "marked" => {
+                let l = vec![sound::Mark { at: 44_100 * 3, name: "Evening walk".into() }, sound::Mark::new(44_100 * 12), sound::Mark { at: 44_100 * 31, name: "Applause, cut it out later".into() }];
+                if let Some(d) = a.docs.first_mut() { d.sound.marks = Arc::new(l.clone()) }
+                if o.dialog == "marks" { Dialog::Marks(l) } else { Dialog::None }
+            }
             "about" => Dialog::About,
             "record" => Dialog::Record,
             "recording" => {
@@ -337,7 +371,7 @@ impl App {
                 let one = sound::demo(20.0);
                 let quiet = Sound::new(one.rate, vec![vec![0.0; one.rate as usize * 3]; 2]);
                 let s = [&quiet, &one, &quiet, &one, &quiet].into_iter().fold(one.clone(), |all, s| all.with(all.len()..all.len(), s));
-                let mut w = crate::split::Split::new(0, &s, &a.set.split);
+                let mut w = crate::split::Split::new(0, &s, &a.set.split, None);
                 (w.all.artist, w.all.album) = ("The Neighbours".into(), "Live in the garden".into());
                 w.list.iter_mut().zip(["Evening walk", "Rain again", "Last train"]).for_each(|(p, t)| p.title = t.into());
                 Dialog::Split(Box::new(w))
@@ -465,7 +499,7 @@ impl App {
         let sel = d.is_some_and(|d| !d.look.select.is_empty());
         match c {
             Cmd::Split => d.is_some_and(|d| d.sound.len() > 0),
-            Cmd::NextMark | Cmd::LastMark => d.is_some_and(|d| !d.sound.marks.is_empty()),
+            Cmd::NextMark | Cmd::LastMark | Cmd::Marks => d.is_some_and(|d| !d.sound.marks.is_empty()),
             Cmd::Undo => d.is_some_and(|d| !d.undo.is_empty()),
             Cmd::Redo => d.is_some_and(|d| !d.redo.is_empty()),
             Cmd::Cut | Cmd::Copy | Cmd::Delete | Cmd::Trim | Cmd::ZoomSelect | Cmd::SelectNone | Cmd::PlayPart => sel,
@@ -492,11 +526,14 @@ impl App {
             Cmd::New => self.add(Doc::new("New sound", Sound::new(44100, vec![vec![0.0; 44100 * 10]; 2]))),
             Cmd::Demo => self.add(Doc::new("Demo song", sound::demo(40.0))),
             Cmd::Save => self.dialog = Dialog::Save,
+            Cmd::Project => self.save_project(ctx, false),
+            Cmd::ProjectAs => self.save_project(ctx, true),
+            Cmd::Marks => self.dialog = Dialog::Marks((*self.docs[self.now].sound.marks).clone()),
             Cmd::Tags => self.dialog = Dialog::Tags((*self.docs[self.now].sound.tags).clone()),
             Cmd::Split => {
                 self.playing = false;
                 let d = &self.docs[self.now];
-                self.dialog = Dialog::Split(Box::new(crate::split::Split::new(d.id, &d.sound, &self.set.split)));
+                self.dialog = Dialog::Split(Box::new(crate::split::Split::new(d.id, &d.sound, &self.set.split, d.split.as_ref())));
             }
             Cmd::Settings => self.dialog = Dialog::Settings,
             Cmd::About => self.dialog = Dialog::About,
@@ -514,7 +551,7 @@ impl App {
             }
             Cmd::Simple => self.set.full = false,
             Cmd::Full => self.set.full = true,
-            Cmd::Close if self.docs[self.now].changed => self.dialog = Dialog::Leave { quit: false },
+            Cmd::Close if self.docs[self.now].unsaved() => self.dialog = Dialog::Leave { quit: false },
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Cmd::Loop => self.looping = !self.looping,
             Cmd::PasteNew => self.add(Doc::new("New sound", clip.unwrap())),
@@ -613,16 +650,16 @@ impl App {
                 let mut m = (*d.sound.marks).clone();
                 let at = d.look.cursor;
                 // On a marker (nearer than a twentieth of a second): it goes away.
-                let near = m.iter().position(|m| m.abs_diff(at) < rate / 20);
+                let near = m.iter().position(|m| m.at.abs_diff(at) < rate / 20);
                 match near {
                     Some(i) => { m.remove(i); }
-                    None => { m.push(at); m.sort_unstable(); }
+                    None => { m.push(sound::Mark::new(at)); m.sort_by_key(|m| m.at); }
                 }
                 let new = Sound { marks: Arc::new(m), ..d.sound.clone() };
                 d.change(if near.is_some() { "Remove marker" } else { "Marker" }, new, sel);
             }
-            Cmd::NextMark => d.look.cursor = d.sound.marks.iter().find(|m| **m > d.look.cursor + rate / 20).copied().unwrap_or(d.look.cursor),
-            Cmd::LastMark => d.look.cursor = d.sound.marks.iter().rev().find(|m| **m + rate / 20 < d.look.cursor).copied().unwrap_or(d.look.cursor),
+            Cmd::NextMark => d.look.cursor = d.sound.marks.iter().map(|m| m.at).find(|m| *m > d.look.cursor + rate / 20).unwrap_or(d.look.cursor),
+            Cmd::LastMark => d.look.cursor = d.sound.marks.iter().rev().map(|m| m.at).find(|m| *m + rate / 20 < d.look.cursor).unwrap_or(d.look.cursor),
             Cmd::Start => d.look.cursor = 0,
             Cmd::End => d.look.cursor = len,
             Cmd::Back => d.look.cursor = d.look.cursor.saturating_sub(rate * 5),
@@ -657,19 +694,39 @@ impl App {
         let o = self.set.save.clone();
         self.job = Some(Job::start("Saving".into(), ctx.clone(), move |p| match files::wait(ask) {
             Some(f) => {
-                let mut path = f.path().to_path_buf();
-                if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case(end)) {
-                    let mut n = path.into_os_string();
-                    n.push(format!(".{end}"));
-                    path = n.into();
-                    if path.exists() {
-                        return Err(format!("There is already a file with the name {}. Nothing was changed; choose another name.", path.display()));
-                    }
-                }
+                let path = with_end(f.path(), end)?;
                 crate::save::save(&sound, &o, &path, p).map(|()| Done::Saved(path))
             }
             None => Ok(Done::Nothing),
         }));
+    }
+
+    /// Into its own project file; asks for a name the first time, or if it is to get another one.
+    pub fn save_project(&mut self, ctx: &egui::Context, ask: bool) {
+        let Some(d) = self.docs.get(self.now) else { return };
+        let state = crate::project::State::new(&d.sound, &d.look, d.split.clone());
+        let (id, sound, known) = (d.id, d.sound.clone(), d.project.clone().filter(|_| !ask));
+        let stem = std::path::Path::new(&d.name).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let window = if known.is_none() { Some(rfd::AsyncFileDialog::new().add_filter("SonusMedicus project", &[crate::project::END]).set_file_name(format!("{stem}.{}", crate::project::END)).save_file()) } else { None };
+        self.job = Some(Job::start("Saving the project".into(), ctx.clone(), move |p| {
+            let path = match (known, window.and_then(files::wait)) {
+                (Some(k), _) => k,
+                (None, Some(f)) => with_end(f.path(), crate::project::END)?,
+                _ => return Ok(Done::Nothing),
+            };
+            crate::project::save(&sound, state, &path, p).map(|()| Done::Project(id, path))
+        }));
+    }
+
+    /// New names for the markers, or fewer of them: one step for Undo.
+    pub fn set_marks(&mut self, mut m: Vec<sound::Mark>) {
+        let Some(d) = self.docs.get_mut(self.now) else { return };
+        m.iter_mut().for_each(|m| m.name = m.name.trim().into());
+        if *d.sound.marks != m {
+            let new = Sound { marks: Arc::new(m), ..d.sound.clone() };
+            let sel = d.look.select.clone();
+            d.change("Markers", new, sel);
+        }
     }
 
     fn job_done(&mut self) {
@@ -681,8 +738,13 @@ impl App {
                 if fix && !list.is_empty() {
                     self.dialog = App::effect(effects::ALL.iter().find(|e| e.kind == Kind::Restore).unwrap());
                 }
-                for (path, s) in list {
-                    self.add(Doc::new(&path.file_name().unwrap_or_default().to_string_lossy(), s));
+                for (path, s, state) in list {
+                    let mut d = Doc::new(&path.file_name().unwrap_or_default().to_string_lossy(), s);
+                    if let Some(st) = state {
+                        d.look = st.look(d.sound.len());
+                        (d.split, d.project) = (st.split, Some(path));
+                    }
+                    self.add(d);
                 }
                 self.note = notes.join(" ");
                 if let Some(path) = strange {
@@ -693,11 +755,24 @@ impl App {
             }
             Ok(Done::Saved(path)) => {
                 let d = &mut self.docs[self.now];
+                self.note = format!("Saved: {}", path.display());
+                // The project is another file: it is not saved by this.
+                if d.project.is_some() {
+                    if d.unsaved() { self.note += ". The project itself is not saved yet." }
+                    return;
+                }
                 d.name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 d.changed = false;
                 d.kept.drain(..).for_each(Kept::delete_last);
-                self.note = format!("Saved: {}", path.display());
             }
+            Ok(Done::Project(id, path)) => if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+                d.name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                (d.changed, d.listed) = (false, false);
+                d.kept.drain(..).for_each(Kept::delete_last);
+                self.note = format!("Project saved: {}. Open it to go on where you are now.", path.display());
+                if let Dialog::Split(s) = &mut self.dialog { s.note = "The project is saved. You can close everything and go on another day.".into() }
+                d.project = Some(path);
+            },
             Ok(Done::Recorded(list)) => {
                 let (n, mut worked) = (list.len(), false);
                 let long = n == 1 && (!list[0].0.raw.marks.is_empty() || list[0].0.raw.seconds(list[0].0.raw.len()) > 300.0);
@@ -745,7 +820,7 @@ impl App {
             Ok(Done::Chosen(l)) => if let Dialog::Convert(c) = &mut self.dialog { c.add(l) },
             Ok(Done::Converted(l, stopped)) => if let Dialog::Convert(c) = &mut self.dialog { c.finished(l, stopped) },
             Ok(Done::Pieces(n, f)) => {
-                self.dialog = Dialog::None;
+                if let Dialog::Split(s) = std::mem::take(&mut self.dialog) && let Some(d) = self.docs.iter_mut().find(|d| d.id == s.id) && d.project.is_none() { d.listed = false }
                 self.note = format!("{n} {} saved in {}. The whole recording is still open and unchanged.", if n == 1 { "file" } else { "files" }, f.display());
                 self.set.split.folder = Some(f);
             }
@@ -854,7 +929,7 @@ impl App {
     pub fn open_raw(&mut self, ctx: &egui::Context, path: PathBuf, how: Raw) {
         self.job = Some(Job::start("Opening".into(), ctx.clone(), move |_| {
             let s = how.open(&std::fs::read(&path).map_err(files::plain)?)?;
-            Ok(Done::Opened(vec![(path, s)], vec!["Only noise? Then this file holds no plain sound, or the choices were not right.".into()], None))
+            Ok(Done::Opened(vec![(path, s, None)], vec!["Only noise? Then this file holds no plain sound, or the choices were not right.".into()], None))
         }));
     }
 
@@ -991,7 +1066,7 @@ impl App {
         }
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let keys = [
-            (Modifiers::SHIFT, Key::N, Cmd::LastMark), (Modifiers::NONE, Key::N, Cmd::NextMark), (Modifiers::NONE, Key::M, Cmd::Mark), (shift, Key::Z, Cmd::Redo), (Modifiers::COMMAND, Key::Z, Cmd::Undo), (Modifiers::COMMAND, Key::Y, Cmd::Redo), (Modifiers::COMMAND, Key::O, Cmd::Open), (Modifiers::COMMAND, Key::N, Cmd::New),
+            (Modifiers::SHIFT, Key::N, Cmd::LastMark), (Modifiers::NONE, Key::N, Cmd::NextMark), (Modifiers::SHIFT, Key::M, Cmd::Marks), (Modifiers::NONE, Key::M, Cmd::Mark), (shift, Key::S, Cmd::Project), (shift, Key::Z, Cmd::Redo), (Modifiers::COMMAND, Key::Z, Cmd::Undo), (Modifiers::COMMAND, Key::Y, Cmd::Redo), (Modifiers::COMMAND, Key::O, Cmd::Open), (Modifiers::COMMAND, Key::N, Cmd::New),
             (Modifiers::COMMAND, Key::S, Cmd::Save), (Modifiers::COMMAND, Key::A, Cmd::SelectAll), (Modifiers::COMMAND, Key::T, Cmd::Trim), (Modifiers::COMMAND, Key::M, Cmd::Mix), (Modifiers::COMMAND, Key::W, Cmd::Close),
             (Modifiers::NONE, Key::Delete, Cmd::Delete), (if cfg!(target_os = "macos") { Modifiers::NONE } else { Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT }, Key::Backspace, Cmd::Delete), (Modifiers::NONE, Key::Space, Cmd::Play), (Modifiers::NONE, Key::Home, Cmd::Start), (Modifiers::NONE, Key::End, Cmd::End),
             (Modifiers::NONE, Key::ArrowLeft, Cmd::Back), (Modifiers::NONE, Key::ArrowRight, Cmd::Forward), (Modifiers::NONE, Key::ArrowUp, Cmd::ZoomIn), (Modifiers::NONE, Key::ArrowDown, Cmd::ZoomOut),
@@ -1034,7 +1109,7 @@ impl App {
         if self.job.is_none() && !self.welcome && !dropped.is_empty() {
             if let Dialog::Convert(c) = &mut self.dialog { c.add(dropped) } else { self.open(ctx, dropped) }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.leaving && (self.job.is_some() || self.rec.as_ref().is_some_and(|r| r.since.is_some()) || self.docs.iter().any(|d| d.changed)) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.leaving && (self.job.is_some() || self.rec.as_ref().is_some_and(|r| r.since.is_some()) || self.docs.iter().any(Doc::unsaved)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.rec.as_ref().is_some_and(|r| r.since.is_some()) {
                 self.note = "Still recording: press Stop first.".into();
@@ -1087,6 +1162,8 @@ impl App {
                         item(ui, self, icons::OPEN, "Open…", "Ctrl+O", Cmd::Open, cmd);
                         item(ui, self, icons::RECORD, "Record…", "", Cmd::Record, cmd);
                         item(ui, self, icons::SAVE, "Save…", "Ctrl+S", Cmd::Save, cmd);
+                        item(ui, self, icons::SAVE, "Save project", "Ctrl+Shift+S", Cmd::Project, cmd);
+                        if self.docs.get(self.now).is_some_and(|d| d.project.is_some()) { item(ui, self, icons::SAVE, "Save project under another name…", "", Cmd::ProjectAs, cmd) }
                         item(ui, self, icons::PENCIL, "Title and artist…", "", Cmd::Tags, cmd);
                         item(ui, self, icons::SWAP, "Convert files…", "", Cmd::Convert, cmd);
                         item(ui, self, icons::CUT, "Split into songs…", "", Cmd::Split, cmd);
@@ -1100,7 +1177,7 @@ impl App {
                         for (i, t, k, c) in [(icons::UNDO, "Undo", "Ctrl+Z", Cmd::Undo), (icons::REDO, "Redo", "Ctrl+Y", Cmd::Redo), (icons::CUT, "Cut", "Ctrl+X", Cmd::Cut), (icons::COPY, "Copy", "Ctrl+C", Cmd::Copy),
                             (icons::PASTE, "Paste", "Ctrl+V", Cmd::Paste), (icons::PASTE_NEW, "Paste as a new sound", "", Cmd::PasteNew), (icons::MIX, "Mix over what is there", "Ctrl+M", Cmd::Mix), (icons::TRASH, "Delete", "Del", Cmd::Delete),
                             (icons::TRIM, "Keep only this part", "Ctrl+T", Cmd::Trim), (icons::SELECT_ALL, "Select everything", "Ctrl+A", Cmd::SelectAll), (icons::X, "Select nothing", "", Cmd::SelectNone),
-                            (icons::MARK, "Put a marker here, or take it away", "M", Cmd::Mark), (icons::FORWARD, "Go to the next marker", "N", Cmd::NextMark), (icons::REWIND, "Go to the marker before", "Shift+N", Cmd::LastMark)] {
+                            (icons::MARK, "Put a marker here, or take it away", "M", Cmd::Mark), (icons::PENCIL, "Names of the markers…", "Shift+M", Cmd::Marks), (icons::FORWARD, "Go to the next marker", "N", Cmd::NextMark), (icons::REWIND, "Go to the marker before", "Shift+N", Cmd::LastMark)] {
                             item(ui, self, i, t, k, c, cmd);
                         }
                     });
@@ -1445,7 +1522,7 @@ impl App {
 
     fn title(&self, i: usize) -> String {
         let d = &self.docs[i];
-        format!("{}  {}{}", icons::FILE_MUSIC, d.name, if d.changed { " *" } else { "" })
+        format!("{}  {}{}", icons::FILE_MUSIC, d.name, if d.unsaved() { " *" } else { "" })
     }
 
     /// Where window `i` starts in the chosen arrangement.
@@ -1558,7 +1635,7 @@ mod tests {
         for (fix, files) in [(true, 1), (false, 1), (true, 0), (false, 1)] {
             a.dialog = Dialog::None;
             a.fix |= fix;
-            a.job = Some(Job::start("t".into(), ctx.clone(), move |_| Ok(Done::Opened((0..files).map(|_| ("a.wav".into(), sound::demo(1.0))).collect(), vec![], None))));
+            a.job = Some(Job::start("t".into(), ctx.clone(), move |_| Ok(Done::Opened((0..files).map(|_| ("a.wav".into(), sound::demo(1.0), None)).collect(), vec![], None))));
             wait(&mut a);
             assert_eq!(matches!(a.dialog, Dialog::Effect { kind: Kind::Restore, .. }), fix && files > 0);
         }
@@ -1651,5 +1728,61 @@ mod tests {
         }
         assert_eq!(a.docs[0].sound.ch[0].data, first);
         assert!(!a.can(Cmd::Undo) && a.can(Cmd::Redo));
+    }
+    #[test]
+    fn a_project_goes_on_another_day() {
+        let ctx = egui::Context::default();
+        let d = std::path::Path::new("target/sound-tests/project-app");
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d).unwrap();
+        let p = d.join("Concert.sonus");
+        let new = || App::new(&ctx, StartOptions { test: true, ..Default::default() });
+        let mut a = new();
+        a.add(Doc::new("Concert.mp3", sound::demo(20.0)));
+        a.docs[0].look.cursor = 300_000;
+        a.run(&ctx, Cmd::Mark);
+        let mut m = (*a.docs[0].sound.marks).clone();
+        m[0].name = " Encore ".into();
+        a.set_marks(m);
+        assert_eq!((a.docs[0].sound.marks[0].name.as_str(), a.docs[0].undo.len()), ("Encore", 2));
+        // Only looking at the list is no work; a title is.
+        a.docs[0].changed = false;
+        a.run(&ctx, Cmd::Split);
+        let Dialog::Split(mut s) = std::mem::take(&mut a.dialog) else { panic!() };
+        a.docs[0].keep_list(&s);
+        assert!(!a.docs[0].unsaved() && a.docs[0].split.is_none());
+        assert_eq!(s.list[1].title, "Encore");
+        s.list[0].title = "Opening".into();
+        a.docs[0].keep_list(&s);
+        assert!(a.docs[0].unsaved());
+        // Closed and opened again in the same run.
+        a.run(&ctx, Cmd::Split);
+        assert!(matches!(&a.dialog, Dialog::Split(n) if n.list == s.list));
+        a.dialog = Dialog::None;
+        a.run(&ctx, Cmd::Close);
+        assert!(matches!(a.dialog, Dialog::Leave { quit: false }) && a.docs.len() == 1, "it must ask first");
+        a.docs[0].project = Some(p.clone());
+        a.docs[0].look.select = 1000..2000;
+        a.run(&ctx, Cmd::Project);
+        wait(&mut a);
+        assert!(!a.docs[0].unsaved() && p.is_file(), "{}", a.note);
+        // An MP3 for the finished song: the project stays what it is.
+        let song = d.join("x.mp3");
+        a.docs[0].changed = true;
+        a.job = Some(Job::start("t".into(), ctx.clone(), move |_| Ok(Done::Saved(song))));
+        wait(&mut a);
+        assert!(a.docs[0].unsaved() && a.docs[0].name == "Concert.sonus" && a.note.contains("not saved yet"));
+        // Another day.
+        let mut b = new();
+        b.open(&ctx, vec![p.clone()]);
+        wait(&mut b);
+        let o = &b.docs[0];
+        assert!(!o.unsaved() && o.project.as_ref() == Some(&p));
+        assert_eq!((o.look.select.clone(), o.look.cursor, &o.sound.marks), (1000..2000, 300_000, &a.docs[0].sound.marks));
+        b.run(&ctx, Cmd::Split);
+        assert!(matches!(&b.dialog, Dialog::Split(n) if n.list == s.list));
+        // The ending is added, but never onto a file nobody was asked about.
+        assert_eq!(with_end(&d.join("New one. Part 2"), "sonus"), Ok(d.join("New one. Part 2.sonus")));
+        assert!(with_end(&d.join("Concert"), "sonus").is_err());
     }
 }

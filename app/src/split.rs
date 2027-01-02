@@ -35,7 +35,21 @@ impl Default for Way {
 
 pub const NAMES: [(&str, &str); 5] = [("01 - Title", "{number} - {title}"), ("Title", "{title}"), ("Artist - Title", "{artist} - {title}"), ("01 - Artist - Title", "{number} - {artist} - {title}"), ("Artist - Album - 01 - Title", "{artist} - {album} - {number} - {title}")];
 
-#[derive(Clone, PartialEq, Debug)]
+/// The list as it is kept with the sound, and in a project.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Work {
+    /// Length of the sound the places belong to.
+    len: usize,
+    list: Vec<Piece>,
+    artist: String,
+    album: String,
+    year: String,
+    genre: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
 pub struct Piece {
     pub at: Range<usize>,
     pub title: String,
@@ -63,19 +77,47 @@ pub struct Split {
     player: Option<(Player, usize)>,
     pub note: String,
     lines: String,
+    /// The list before the user did anything.
+    first: Work,
 }
 
 /// What the user wants after a click in the window.
 #[derive(PartialEq)]
-pub enum Want { Nothing, Folder, Save, Open, Close }
+pub enum Want { Nothing, Folder, Save, Open, Close, Project }
 
 impl Split {
-    pub fn new(id: usize, sound: &Sound, way: &Way) -> Split {
+    pub fn new(id: usize, sound: &Sound, way: &Way, old: Option<&Work>) -> Split {
         let all = Tags { title: String::new(), track: String::new(), ..(*sound.tags).clone() };
-        let mut s = Split { id, loud: live::loudnesses(sound), list: vec![], all, chosen: 0, look: Look::all(sound.len()), sound: sound.clone(), drag: None, player: None, note: String::new(), lines: String::new() };
+        let mut s = Split { id, loud: live::loudnesses(sound), list: vec![], all, chosen: 0, look: Look::all(sound.len()), sound: sound.clone(), drag: None, player: None, note: String::new(), lines: String::new(), first: Work::default() };
         // The user's own markers know better than any silence.
         if s.sound.marks.is_empty() { s.by_silence(way) } else { s.by_marks() }
+        s.first = s.work();
+        if let Some(w) = old { s.take(w) }
         s
+    }
+    pub fn work(&self) -> Work {
+        let a = &self.all;
+        Work { len: self.sound.len(), list: self.list.clone(), artist: a.artist.clone(), album: a.album.clone(), year: a.year.clone(), genre: a.genre.clone() }
+    }
+    /// The list, if the user has done anything with it.
+    pub fn touched(&self) -> Option<Work> {
+        let w = self.work();
+        (w != self.first).then_some(w)
+    }
+    /// Goes on with an earlier list.
+    fn take(&mut self, w: &Work) {
+        let len = self.sound.len();
+        let mut list: Vec<Piece> = w.list.iter().cloned().map(|mut p| { p.at = p.at.start.min(len)..p.at.end.min(len); p }).filter(|p| p.at.start < p.at.end).collect();
+        list.sort_by_key(|p| p.at.start);
+        for i in 1..list.len() {
+            list[i].at.start = list[i].at.start.max(list[i - 1].at.end);
+        }
+        list.retain(|p| p.at.start < p.at.end);
+        if !list.is_empty() { self.list = list }
+        (self.all.artist, self.all.album, self.all.year, self.all.genre) = (w.artist.clone(), w.album.clone(), w.year.clone(), w.genre.clone());
+        if w.len != len {
+            self.note = "The sound has become longer or shorter since you made this list. Please check where each song begins and ends.".into();
+        }
     }
     /// New places; titles already typed stay with their numbers.
     fn set(&mut self, l: Vec<Range<usize>>) {
@@ -89,11 +131,15 @@ impl Split {
     }
     fn by_marks(&mut self) {
         let mut l = vec![0];
-        l.extend(self.sound.marks.iter());
+        l.extend(self.sound.marks.iter().map(|m| m.at));
         l.push(self.sound.len());
         // Less than a second before the first marker is only the start of the recording.
         let r = self.sound.rate as usize;
         self.set(l.windows(2).map(|w| w[0]..w[1]).filter(|w| w.len() >= r).collect());
+        // A marker with a name names the song that begins there.
+        for m in self.sound.marks.iter().filter(|m| !m.name.is_empty()) {
+            if let Some(p) = self.list.iter_mut().find(|p| p.at.start == m.at) { p.title = m.name.clone() }
+        }
     }
     fn cut(&mut self, at: usize) {
         let room = self.sound.rate as usize / 10;
@@ -396,7 +442,8 @@ pub fn show(ui: &mut Ui, p: &Palette, w: &WaveColors, s: &mut Split, way: &mut W
         let n = labels.len();
         if ok_button(ui, p, n > 0, &if n == 1 { "Save 1 file".to_string() } else { format!("Save {n} files") }) { want = Want::Save }
         if ui.add_enabled(n > 0, egui::Button::new("Open them as separate sounds")).on_hover_text("To work on each of them before saving").clicked() { want = Want::Open }
-        if ui.button("Cancel").clicked() { want = Want::Close }
+        if ui.button("Close").on_hover_text("Your list stays as long as the sound is open").clicked() { want = Want::Close }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| if ui.button(format!("{}  Not finished? Save project", icons::SAVE)).on_hover_text("Keeps the sound, your markers and this list in one file, so that you can go on another day").clicked() { want = Want::Project });
     }));
     want
 }
@@ -423,7 +470,7 @@ mod tests {
     }
     #[test]
     fn cutting_and_joining() {
-        let mut s = Split::new(1, &music(), &Way::default());
+        let mut s = Split::new(1, &music(), &Way::default(), None);
         assert_eq!(s.list.len(), 3);
         s.list[0].title = "One".into();
         s.cut(8000);
@@ -438,8 +485,16 @@ mod tests {
         let l = s.labels();
         assert_eq!(l.iter().map(|l| (l.1.track.as_str(), l.1.title.as_str())).collect::<Vec<_>>(), [("1", "A"), ("2", "C")]);
         // Markers: the start before the first one is a piece, too, if it is longer than a second.
-        let m = Sound { marks: Arc::new(vec![4000, 60000]), ..music() };
-        assert_eq!(Split::new(1, &m, &Way::default()).list.iter().map(|p| p.at.clone()).collect::<Vec<_>>(), [4000..60000, 60000..144000]);
+        let m = Sound { marks: Arc::new(vec![crate::sound::Mark::new(4000), crate::sound::Mark { at: 60000, name: "Encore".into() }]), ..music() };
+        let mut s = Split::new(1, &m, &Way::default(), None);
+        assert_eq!((s.list[1].title.as_str(), s.touched()), ("Encore", None));
+        // The window is closed and opened again, also after the sound was made shorter.
+        s.list[0].title = "Mine".into();
+        let w = s.touched().unwrap();
+        assert_eq!(Split::new(1, &m, &Way::default(), Some(&w)).list, s.list);
+        let short = Split::new(1, &m.part(0..50000), &Way::default(), Some(&w));
+        assert_eq!((short.list.len(), short.list[0].at.clone(), short.list[0].title.as_str(), short.note.is_empty()), (1, 4000..50000, "Mine", false));
+        assert_eq!(Split::new(1, &m, &Way::default(), None).list.iter().map(|p| p.at.clone()).collect::<Vec<_>>(), [4000..60000, 60000..144000]);
     }
     #[test]
     fn all_are_saved_and_nothing_is_overwritten() {
@@ -447,7 +502,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("01 - Same.flac"), "old").unwrap();
-        let mut s = Split::new(1, &music(), &Way::default());
+        let mut s = Split::new(1, &music(), &Way::default(), None);
         s.all.artist = "The Band".into();
         s.all.album = "Live".into();
         s.list.iter_mut().for_each(|p| p.title = "Same".into());

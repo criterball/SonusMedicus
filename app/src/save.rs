@@ -151,13 +151,9 @@ impl<W: Write> Write for Stoppable<'_, W> {
     }
 }
 
-fn seconds(s: &Sound) -> Vec<f64> {
-    s.marks.iter().map(|m| s.seconds(*m)).collect()
-}
-
 pub fn write(s: &Sound, o: &Options, w: &mut (impl Write + Seek), p: &Progress) -> Result<(), String> {
     let (n, len) = (s.ch.len(), s.len());
-    let marks = seconds(s);
+    let marks = s.places();
     let step = |at: usize| {
         p.done.store((at as u64 * 1000 / len.max(1) as u64) as u32, Relaxed);
         if p.cancel.load(Relaxed) { Err(String::new()) } else { Ok(()) }
@@ -233,7 +229,7 @@ pub fn write(s: &Sound, o: &Options, w: &mut (impl Write + Seek), p: &Progress) 
                 w.write_all(&[0]).map_err(plain)?;
             }
             let mut end = vec![];
-            let more: &[(&[u8; 4], Vec<u8>)] = &if wav { vec![(b"cue ", crate::tags::cue(&s.marks)), (b"LIST", s.tags.info()), (b"id3 ", s.tags.id3(&[]))] } else { vec![(b"ID3 ", s.tags.id3(&marks))] };
+            let more: &[(&[u8; 4], Vec<u8>)] = &if wav { vec![(b"cue ", crate::tags::cue(&s.marks)), (b"LIST", crate::tags::cue_names(&s.marks)), (b"LIST", s.tags.info()), (b"id3 ", s.tags.id3(&[]))] } else { vec![(b"ID3 ", s.tags.id3(&marks))] };
             for (id, b) in more.iter().filter(|m| !m.1.is_empty()) {
                 let n = b.len() as u32;
                 end.extend(*id);
@@ -368,6 +364,26 @@ pub fn save(s: &Sound, o: &Options, path: &Path, p: &Progress) -> Result<(), Str
     if p.cancel.load(Relaxed) {
         return Err(String::new());
     }
+    beside(path, |part, file| if o.format == Format::M4a {
+        drop(file);
+        crate::system::save_m4a(s, o.m4a_rate, part, p).and_then(|()| File::options().read(true).write(true).open(part).and_then(|mut f| { s.tags.into_m4a(&mut f, &s.places())?; f.sync_all() }).map_err(plain))
+    } else {
+        through(file, |w| write(s, o, w, p))
+    })
+}
+
+/// A file of any kind, as careful as `save`.
+pub fn put(path: &Path, f: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>) -> Result<(), String> {
+    beside(path, |_, file| through(file, f))
+}
+
+fn through(file: File, f: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>) -> Result<(), String> {
+    let mut w = BufWriter::new(file);
+    f(&mut w)?;
+    w.into_inner().map_err(|e| plain(e.into_error()))?.sync_all().map_err(plain)
+}
+
+fn beside(path: &Path, f: impl FnOnce(&Path, File) -> Result<(), String>) -> Result<(), String> {
     let mut name = path.file_name().ok_or("No file name.")?.to_os_string();
     name.push(".part");
     let part = path.with_file_name(name);
@@ -376,16 +392,7 @@ pub fn save(s: &Sound, o: &Options, path: &Path, p: &Progress) -> Result<(), Str
         std::io::ErrorKind::AlreadyExists => format!("A left-over file is in the way: {}. Move it away, or choose another name.", part.display()),
         _ => plain(e),
     })?;
-    let r = if o.format == Format::M4a {
-        drop(file);
-        crate::system::save_m4a(s, o.m4a_rate, &part, p).and_then(|()| File::options().read(true).write(true).open(&part).and_then(|mut f| { s.tags.into_m4a(&mut f, &seconds(s))?; f.sync_all() }).map_err(plain))
-    } else {
-        let mut w = BufWriter::new(file);
-        write(s, o, &mut w, p)
-            .and_then(|()| w.into_inner().map_err(|e| plain(e.into_error())))
-            .and_then(|file| file.sync_all().map_err(plain))
-    }
-    .and_then(|()| std::fs::rename(&part, path).map_err(plain));
+    let r = f(&part, file).and_then(|()| std::fs::rename(&part, path).map_err(plain));
     if r.is_err() {
         let _ = std::fs::remove_file(&part);
     }

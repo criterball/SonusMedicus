@@ -2,7 +2,7 @@
 
 use crate::old;
 use crate::big::Maker;
-use crate::sound::{Channel, Sound};
+use crate::sound::{Channel, Mark, Sound};
 use crate::tags::Tags;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -16,7 +16,7 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 
 pub const READS: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus", "aiff", "aif", "aifc", "mp4", "mp2", "mp1", "caf", "mka", "mkv", "webm", "m4b", "m4r", "mov",
-    "au", "snd", "voc", "8svx", "iff", "svx", "3gp", "3g2", "3gpp", "amr", "awb", "mod", "xm", "s3m", "it", "wma", "asf", "wmv", "avi", "ac3", "eac3", "ec3"];
+    "au", "snd", "voc", "8svx", "iff", "svx", "3gp", "3g2", "3gpp", "amr", "awb", "mod", "xm", "s3m", "it", "wma", "asf", "wmv", "avi", "ac3", "eac3", "ec3", crate::project::END];
 
 #[derive(Default)]
 pub struct Progress {
@@ -29,8 +29,11 @@ pub struct Progress {
 
 pub enum Done {
     /// Files with their sounds, what the user should know about them, and a file nobody knows.
-    Opened(Vec<(PathBuf, Sound)>, Vec<String>, Option<PathBuf>),
+    /// A project comes with what else was in it.
+    Opened(Vec<(PathBuf, Sound, Option<Box<crate::project::State>>)>, Vec<String>, Option<PathBuf>),
     Saved(PathBuf),
+    /// The sound with this number, as a project.
+    Project(usize, PathBuf),
     /// The sound with this number was changed: what was done, the new sound, the changed stretch, a remark.
     Changed(usize, &'static str, Sound, std::ops::Range<usize>, String, crate::past::Step),
     /// The same for cutting, pasting and undoing.
@@ -154,6 +157,15 @@ pub fn open(path: &Path, p: &Progress) -> old::Opened {
         return crate::ac3::open(&all(&mut file)?, p);
     }
     let e = match usual(path, p, head.starts_with(b"OggS")) {
+        // A project of our own: a FLAC file with more in it.
+        Ok((s, note)) if head.starts_with(b"fLaC") => {
+            let (s, more) = match crate::project::state(path) {
+                Ok(None) => (s, None),
+                Ok(Some(st)) => (st.finish(s), st.newer().then(|| "This project was made by a newer version; something in it may be missing here.".to_string())),
+                Err(e) => (s, Some(e)),
+            };
+            return Ok((s, match (note, more) { (Some(a), Some(b)) => Some(format!("{a} {b}")), (a, b) => a.or(b) }));
+        }
         Err(e) if !e.is_empty() => e,
         r => return r,
     };
@@ -323,10 +335,14 @@ fn usual(path: &Path, p: &Progress, ogg: bool) -> old::Opened {
     }
     let _ = File::open(path).and_then(|mut f| { let _ = tags.collect_chunks(&mut f, &mut marks); crate::tags::more_marks(&mut f, &mut marks) });
     let len = ch[0].data.len();
-    let mut marks: Vec<usize> = marks.iter().map(|t| (t * rate as f64).round() as usize).filter(|m| *m < len).collect();
-    marks.sort_unstable();
-    // Some were found twice.
-    marks.dedup_by(|a, b| a.abs_diff(*b) <= rate as usize / 1000);
+    let mut marks: Vec<Mark> = marks.into_iter().map(|(t, name)| Mark { at: (t * rate as f64).round() as usize, name }).filter(|m| m.at < len).collect();
+    marks.sort_by_key(|m| m.at);
+    // Some were found twice, perhaps only once with a name.
+    marks.dedup_by(|a, b| {
+        let same = a.at.abs_diff(b.at) <= rate as usize / 1000;
+        if same && b.name.is_empty() { b.name = std::mem::take(&mut a.name) }
+        same
+    });
     Ok((Sound { tags: Arc::new(tags), marks: Arc::new(marks), rate, ch }, note))
 }
 
@@ -337,7 +353,9 @@ pub fn open_all(files: Vec<PathBuf>, p: &Progress) -> Result<Done, String> {
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match open(&f, p) {
             Ok((s, note)) => {
-                good.push((f, s));
+                let own = f.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::project::END));
+                let state = if own { crate::project::state(&f).ok().flatten().map(Box::new) } else { None };
+                good.push((f, s, state));
                 notes.extend(note.map(|n| format!("{name}: {n}")));
             }
             Err(e) if e.is_empty() => return Err(e),
@@ -478,7 +496,8 @@ mod tests {
         let full = Tags { title: t("Grüße aus Łódź"), artist: t("東京 Band"), album: t("Odd"), album_artist: t("Various"), composer: t("J. S. Bach"), year: t("1987"), track: t("7"), genre: t("Folk"), comment: t("Two\nlines"), cover: Some((t("image/png"), png)) };
         let few = Tags { title: t("Only this"), ..Tags::default() };
         for (n, tags) in [("full", &full), ("few", &few), ("none", &Tags::default())] {
-            let marks = if n == "few" { vec![] } else { vec![0, 4410, 22050, 40000] };
+            let named = |at, name: &str| Mark { at, name: name.into() };
+            let marks = if n == "few" { vec![] } else { vec![named(0, ""), named(4410, "Łódź = 東京"), named(22050, ""), named(40000, "The end")] };
             let s = Sound { tags: Arc::new(tags.clone()), marks: Arc::new(marks.clone()), ..crate::sound::demo(1.0) };
             for (f, e) in [(Format::Mp3, "mp3"), (Format::Wav, "wav"), (Format::Aiff, "aiff"), (Format::Flac, "flac"), (Format::Ogg, "ogg"), (Format::Opus, "opus"), (Format::M4a, "m4a")] {
                 if f == Format::M4a && !crate::system::m4a() { continue }
@@ -490,7 +509,7 @@ mod tests {
                 assert_eq!(*r.tags, *tags, "{n}.{e}");
                 // Not one more, not one less, right to a thousandth of a second.
                 assert_eq!(r.marks.len(), marks.len(), "{n}.{e}");
-                assert!(r.marks.iter().zip(&marks).all(|(a, b)| (*a as f64 / r.rate as f64 - *b as f64 / 44100.0).abs() < 0.0011), "{n}.{e}");
+                assert!(r.marks.iter().zip(&marks).all(|(a, b)| a.name == b.name && (a.at as f64 / r.rate as f64 - b.at as f64 / 44100.0).abs() < 0.0011), "{n}.{e}: {:?}", r.marks);
             }
         }
     }
